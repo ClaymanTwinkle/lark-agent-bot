@@ -1349,7 +1349,7 @@ func (p *Platform) isMessageRecalled(messageID string) bool {
 
 func isMessageWithdrawnCode(code int, msg string) bool {
 	msg = strings.ToLower(strings.TrimSpace(msg))
-	if code == 230011 {
+	if code == 230011 || strings.Contains(msg, "code=230011") {
 		return true
 	}
 	for _, needle := range []string{"withdrawn", "recalled", "recall", "deleted", "not found", "not exist", "撤回"} {
@@ -3541,13 +3541,35 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 	return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
 }
 
-// NotifyMessageRecall must not use the reply API: the trigger no longer exists.
+// NotifyMessageRecall must not reply to the recalled trigger itself: it no
+// longer exists. In a topic session where a follow-up message was recalled,
+// reply to the topic root inside the topic so the notice stays with the
+// conversation, falling back to a new chat message if that reply fails.
 func (p *Platform) NotifyMessageRecall(ctx context.Context, rctx any, content string) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("%s: recall notification: invalid reply context type %T", p.tag(), rctx)
 	}
 	msgType, msgBody := buildReplyContent(content)
+	if target := p.recallReplyTarget(rc); target.replyTo != "" {
+		threadRC := rc
+		threadRC.messageID = target.replyTo
+		err := p.replyMessage(ctx, threadRC, msgType, msgBody)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		if isMessageWithdrawnError(err) {
+			p.markMessageRecalled(target.replyTo)
+		}
+		slog.Warn(p.tag()+": recall notification thread reply failed, falling back to chat message",
+			"root_message_id", target.replyTo,
+			"chat_id", rc.chatID,
+			"error", err,
+		)
+	}
 	return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
 }
 

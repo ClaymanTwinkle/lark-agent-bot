@@ -444,41 +444,48 @@ func TestSessionRouting_Outbound(t *testing.T) {
 	userKey := replyContext{messageID: "om_msg", chatID: "oc_chat", sessionKey: "feishu:oc_chat:ou_user"}
 	chatKey := replyContext{messageID: "om_msg", chatID: "oc_chat", sessionKey: "feishu:oc_chat"}
 	rootKey := replyContext{messageID: "om_msg", chatID: "oc_chat", sessionKey: "feishu:oc_chat:root:om_root"}
+	rootSelfKey := replyContext{messageID: "om_root", chatID: "oc_chat", sessionKey: "feishu:oc_chat:root:om_root"}
 	rootNoTrigger := replyContext{chatID: "oc_chat", sessionKey: "feishu:oc_chat:root:om_root"}
 	toUser := replyContext{chatID: "ou_user", sessionKey: "feishu:ou_user:ou_user"}
 	otherPlatformRoot := replyContext{messageID: "om_msg", chatID: "oc_chat", sessionKey: "lark:oc_chat:root:om_root"}
 
 	const (
-		reply    = "reply om_msg"
-		inThread = "reply om_msg in_thread"
-		toChat   = "create chat_id:oc_chat"
-		toOpenID = "create open_id:ou_user"
+		reply        = "reply om_msg"
+		inThread     = "reply om_msg in_thread"
+		replyRoot    = "reply om_root"
+		inThreadRoot = "reply om_root in_thread"
+		toChat       = "create chat_id:oc_chat"
+		toOpenID     = "create open_id:ou_user"
 	)
 	cases := map[string]tc{
 		// thread_isolation off: reply to the trigger in the main chat.
 		"off/user":                {false, true, userKey, reply, toChat, toChat},
 		"off/chat":                {false, true, chatKey, reply, toChat, toChat},
 		"off/root":                {false, true, rootKey, reply, toChat, toChat},
+		"off/root-self":           {false, true, rootSelfKey, replyRoot, toChat, toChat},
 		"off/root-no-trigger":     {false, true, rootNoTrigger, toChat, toChat, toChat},
 		"off/open-id":             {false, true, toUser, toOpenID, toOpenID, toOpenID},
 		"off/other-platform-root": {false, true, otherPlatformRoot, reply, toChat, toChat},
 		// thread_isolation on: topic sessions reply inside the topic.
 		"on/user":                {true, true, userKey, reply, toChat, toChat},
 		"on/chat":                {true, true, chatKey, reply, toChat, toChat},
-		"on/root":                {true, true, rootKey, inThread, inThread, toChat},
+		"on/root":                {true, true, rootKey, inThread, inThread, inThreadRoot},
+		"on/root-self":           {true, true, rootSelfKey, inThreadRoot, inThreadRoot, toChat},
 		"on/root-no-trigger":     {true, true, rootNoTrigger, toChat, toChat, toChat},
 		"on/open-id":             {true, true, toUser, toOpenID, toOpenID, toOpenID},
-		"on/other-platform-root": {true, true, otherPlatformRoot, inThread, inThread, toChat},
+		"on/other-platform-root": {true, true, otherPlatformRoot, inThread, inThread, inThreadRoot},
 		// reply_to_trigger = false: always a new message.
 		"off-noreply/user":                {false, false, userKey, toChat, toChat, toChat},
 		"off-noreply/chat":                {false, false, chatKey, toChat, toChat, toChat},
 		"off-noreply/root":                {false, false, rootKey, toChat, toChat, toChat},
+		"off-noreply/root-self":           {false, false, rootSelfKey, toChat, toChat, toChat},
 		"off-noreply/root-no-trigger":     {false, false, rootNoTrigger, toChat, toChat, toChat},
 		"off-noreply/open-id":             {false, false, toUser, toOpenID, toOpenID, toOpenID},
 		"off-noreply/other-platform-root": {false, false, otherPlatformRoot, toChat, toChat, toChat},
 		"on-noreply/user":                 {true, false, userKey, toChat, toChat, toChat},
 		"on-noreply/chat":                 {true, false, chatKey, toChat, toChat, toChat},
 		"on-noreply/root":                 {true, false, rootKey, toChat, toChat, toChat},
+		"on-noreply/root-self":            {true, false, rootSelfKey, toChat, toChat, toChat},
 		"on-noreply/root-no-trigger":      {true, false, rootNoTrigger, toChat, toChat, toChat},
 		"on-noreply/open-id":              {true, false, toUser, toOpenID, toOpenID, toOpenID},
 		"on-noreply/other-platform-root":  {true, false, otherPlatformRoot, toChat, toChat, toChat},
