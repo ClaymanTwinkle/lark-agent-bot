@@ -140,14 +140,31 @@ type replyTarget struct {
 // Send, and they quote the message that started the turn. Two senders
 // differ. SendCard, used for permission and question cards among others,
 // sends a new message as core asks of it, but in a topic session it replies
-// inside the topic so the card stays there.
-// NotifyMessageRecall always sends a new message: the message it would reply
-// to is gone.
+// inside the topic so the card stays there. NotifyMessageRecall cannot reply
+// to the recalled trigger itself; see recallReplyTarget.
 func (p *Platform) replyTarget(rc replyContext) replyTarget {
 	if rc.messageID == "" || p.noReplyToTrigger {
 		return replyTarget{}
 	}
 	return replyTarget{replyTo: rc.messageID, inThread: p.threadScoped(rc.sessionKey)}
+}
+
+// recallReplyTarget decides where a recall notification for rc goes. The
+// recalled trigger message itself no longer exists, so non-topic sessions and
+// recalls of a topic's own root message send a new chat message. When a
+// follow-up message inside a topic session is recalled (with thread_isolation
+// and reply_to_trigger on), reply to the topic's root inside the topic so the
+// notice stays with the conversation, unless the root is already known to be
+// recalled.
+func (p *Platform) recallReplyTarget(rc replyContext) replyTarget {
+	if !p.replyTarget(rc).inThread {
+		return replyTarget{}
+	}
+	_, _, rootID, ok := topicOfSessionKey(rc.sessionKey)
+	if !ok || rootID == rc.messageID || p.isMessageRecalled(rootID) {
+		return replyTarget{}
+	}
+	return replyTarget{replyTo: rootID, inThread: true}
 }
 
 // ReconstructReplyCtx rebuilds the reply context of a stored session key, for
