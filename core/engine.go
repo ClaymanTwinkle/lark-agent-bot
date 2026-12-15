@@ -610,6 +610,29 @@ func leaveQueueAll(queue []queuedMessage) {
 	}
 }
 
+// toMessage reconstructs a Message for re-dispatching a queued message onto a
+// fresh session after a cancelled turn times out.
+func (q queuedMessage) toMessage(sessionKey string) *Message {
+	plat := q.msgPlatform
+	if plat == "" && q.platform != nil {
+		plat = q.platform.Name()
+	}
+	return &Message{
+		SessionKey:        sessionKey,
+		Platform:          plat,
+		MessageID:         q.messageID,
+		UserID:            q.userID,
+		UserName:          q.userName,
+		Content:           q.content,
+		Images:            q.images,
+		Files:             q.files,
+		ReplyCtx:          q.replyCtx,
+		FromVoice:         q.fromVoice,
+		ChannelKey:        q.channelKey,
+		UserMessageTimeMs: q.userMessageTimeMs,
+	}
+}
+
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
 	agentSession AgentSession
@@ -617,6 +640,7 @@ type interactiveState struct {
 	// turn. Set by getOrCreateInteractiveStateWith so /stop can release the
 	// lock after tearing the turn down (cc-connect#1830).
 	busySession              *Session
+	sessions                 *SessionManager // owns busySession (per-workspace in multi-workspace mode)
 	platform                 Platform
 	replyCtx                 any
 	currentMessageID         string
@@ -867,6 +891,11 @@ func (s *interactiveState) isStopped() bool {
 func (s *interactiveState) markStopped() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.markStoppedLocked()
+}
+
+// markStoppedLocked marks the state stopped and closes stopCh. s.mu must be held.
+func (s *interactiveState) markStoppedLocked() {
 	if s.stopped {
 		return
 	}
@@ -3485,8 +3514,8 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 	defer state.mu.Unlock()
 
 	// Allow queueing when agentSession is nil (session is starting up,
-	// issue cc-connect#565). Only reject if the session was established and died.
-	if state.agentSession != nil && !state.agentSession.Alive() {
+	// issue cc-connect#565). Reject if the state was stopped or the session died.
+	if state.stopped || (state.agentSession != nil && !state.agentSession.Alive()) {
 		return false
 	}
 
@@ -4380,6 +4409,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		if !needRecycle {
 			state.mu.Lock()
 			state.busySession = session
+			state.sessions = sessions
 			state.mu.Unlock()
 			return state
 		}
@@ -4442,7 +4472,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	// Check if context is already canceled (e.g. during shutdown/restart)
 	if e.ctx.Err() != nil {
 		slog.Debug("skipping session start: context canceled", "session_key", sessionKey)
-		newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, busySession: session}
+		newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, busySession: session, sessions: sessions}
 		adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 		state = newState
 		e.interactiveStates[sessionKey] = state
@@ -4525,7 +4555,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 				Platform:   p.Name(),
 				Error:      fmt.Sprintf("failed to start session: %v", err),
 			})
-			newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, busySession: session}
+			newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, busySession: session, sessions: sessions}
 			adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 			state = newState
 			e.interactiveStates[sessionKey] = state
@@ -4565,6 +4595,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	newState := &interactiveState{
 		agentSession:     agentSession,
 		busySession:      session,
+		sessions:         sessions,
 		platform:         p,
 		replyCtx:         replyCtx,
 		agent:            agent,
@@ -5714,6 +5745,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			state.eventsNeedResync = false
 			cancelled, cancelSilent := state.turnCancelled, state.turnCancelSilent
 			state.turnCancelled, state.turnCancelSilent = false, false
+			state.advanceTurnLocked()
 			state.mu.Unlock()
 
 			fullResponse := event.Content
@@ -6124,6 +6156,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				state.fromVoice = queued.fromVoice
 				state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 				state.turnUserID = queued.userID
+				state.advanceTurnLocked()
 				state.mu.Unlock()
 
 				// Keep the previous message in progress if it left background
@@ -6273,6 +6306,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			sp.discard()
 			state.mu.Lock()
 			state.turnCancelled, state.turnCancelSilent = false, false
+			state.advanceTurnLocked()
 			state.mu.Unlock()
 			// A backend can create its resumable session before a turn fails
 			// (for example Codex emits thread.started, then turn.failed). Persist
@@ -6542,6 +6576,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.fromVoice = queued.fromVoice
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 		state.turnUserID = queued.userID
+		state.advanceTurnLocked()
 		state.mu.Unlock()
 		queued.leaveQueue()
 
@@ -7396,7 +7431,7 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 	e.reply(p, msg.ReplyCtx,
 		e.i18n.Tf(MsgSwitchSuccess, displayName, shortID, matched.MessageCount))
 	if attached != nil {
-		state := &interactiveState{agentSession: attached, busySession: session, agent: agent, platform: p, replyCtx: msg.ReplyCtx}
+		state := &interactiveState{agentSession: attached, busySession: session, sessions: sessions, agent: agent, platform: p, replyCtx: msg.ReplyCtx}
 		e.interactiveMu.Lock()
 		// A foreground session may have raced with the command.
 		if _, exists := e.interactiveStates[interactiveKey]; exists || e.ctx.Err() != nil {
@@ -10604,7 +10639,11 @@ func (e *Engine) stopInteractiveSessionIfCurrent(sessionKey string, notifyQueued
 		pending.resolve()
 	}
 	if notifyQueued {
-		e.notifyDroppedQueuedMessages(state, fmt.Errorf("session reset"))
+		dropReason := fmt.Errorf("session reset")
+		if interrupt {
+			dropReason = fmt.Errorf("%s", e.i18n.T(MsgExecutionStopped))
+		}
+		e.notifyDroppedQueuedMessages(state, dropReason)
 	} else {
 		dropped = takePendingMessages(state)
 	}

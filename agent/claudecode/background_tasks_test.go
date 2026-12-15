@@ -66,3 +66,53 @@ func TestFinishReadLoop_ClearsBackgroundTasks(t *testing.T) {
 		t.Fatalf("BackgroundTasks() after the process exited = %+v, want none", got)
 	}
 }
+
+// Regression test for subagent events leaking into the main session stream:
+// Claude Code emits assistant/user lines for running subagents (including
+// background subagents after the main turn ended) tagged with parent_tool_use_id.
+// Emitting them onto cs.events caused the unsolicited reader to mistake a
+// background subagent's tool call for a main-session turn, locking the session
+// and making /stop time out because no main turn was running to emit a result.
+func TestSubagentEventsIgnored(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cs := &claudeSession{events: make(chan core.Event, 16), ctx: ctx}
+	cs.alive.Store(true)
+	cs.recoverUsageOnce.Do(func() {})
+	cs.activeModel.Store("claude-opus-main")
+	cs.lastUsage = &core.ContextUsage{UsedTokens: 150000, TotalTokens: 150000, ContextWindow: 200000}
+	cs.usageSource = "event"
+
+	// Subagent assistant (thinking, tool_use, text, and smaller subagent usage).
+	cs.handleReadLoopLine(`{"type":"assistant","parent_tool_use_id":"toolu_agent_1","message":{"model":"claude-haiku-sub","usage":{"input_tokens":100,"cache_read_input_tokens":500,"cache_creation_input_tokens":0,"output_tokens":10},"content":[{"type":"thinking","thinking":"sub thought"},{"type":"tool_use","id":"toolu_sub_read","name":"Read","input":{"file_path":"a.go"}},{"type":"text","text":"subagent text"}]}}`)
+	// Subagent user (tool_result and Stop hook feedback).
+	cs.handleReadLoopLine(`{"type":"user","parent_tool_use_id":"toolu_agent_1","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sub_read","is_error":false,"content":"file body"},{"type":"text","text":"Stop hook feedback: sub"}]}}`)
+	// Subagent api_retry / system model update.
+	cs.handleReadLoopLine(`{"type":"system","subtype":"api_retry","parent_tool_use_id":"toolu_agent_1","model":"claude-haiku-sub","attempt":1,"max_retries":3,"retry_delay_ms":1000,"error":"rate_limit"}`)
+	// Subagent result (defensive: subagents normally don't emit top-level results).
+	cs.handleReadLoopLine(`{"type":"result","parent_tool_use_id":"toolu_agent_1","subtype":"success","result":"sub done"}`)
+
+	select {
+	case ev := <-cs.events:
+		t.Fatalf("subagent stream line emitted main-session event: %+v", ev)
+	default:
+	}
+
+	if got := cs.GetContextUsage(); got == nil || got.UsedTokens != 150000 {
+		t.Fatalf("main context usage overwritten by subagent: got %+v, want UsedTokens=150000", got)
+	}
+	if got := cs.GetModel(); got != "claude-opus-main" {
+		t.Fatalf("main activeModel overwritten by subagent: got %q, want claude-opus-main", got)
+	}
+
+	// Main-session events (parent_tool_use_id null or omitted) must still pass through.
+	cs.handleReadLoopLine(`{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"main reply"}]}}`)
+	select {
+	case ev := <-cs.events:
+		if ev.Type != core.EventText || ev.Content != "main reply" {
+			t.Fatalf("main event = %+v, want EventText(\"main reply\")", ev)
+		}
+	default:
+		t.Fatal("main-session assistant event with parent_tool_use_id=null was dropped")
+	}
+}
