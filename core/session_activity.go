@@ -92,6 +92,13 @@ func (s *interactiveState) setAgentTurn(active bool) {
 	s.mu.Unlock()
 }
 
+// advanceTurnLocked bumps turnSeq when a turn completes or transitions inline
+// to the next queued turn within the same beginTurn scope, so
+// awaitCancelledTurn stops watching the previous turn. s.mu must be held.
+func (s *interactiveState) advanceTurnLocked() {
+	s.turnSeq++
+}
+
 // inUseSince reports whether the session is busy or, for a non-zero cutoff,
 // last worked after it, with the reason when it is busy.
 func (s *interactiveState) inUseSince(cutoff time.Time) (bool, sessionWork) {

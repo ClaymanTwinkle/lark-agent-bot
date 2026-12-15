@@ -37,6 +37,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1604,6 +1605,87 @@ func TestCUJ_C5_StopKeepsSameSession(t *testing.T) {
 	if env.activeSession(key).ID != oldID {
 		t.Fatalf("/stop changed active session %s → %s; should stay on same session", oldID, env.activeSession(key).ID)
 	}
+
+	// Sub-case: /stop during a turn that refuses to end in time must NOT drop
+	// follow-up messages sent after /stop with "session reset"; they must run
+	// on the same logical session once the stuck process closes.
+	t.Run("PostStopFollowUpSurvivesCancelTimeout", func(t *testing.T) {
+		sess1 := newCancellableSession("c5-agent-1")
+		sess1.silent = true
+		sess2 := newCancellableSession("c5-agent-1")
+
+		p := &stubPlatformEngine{n: "test"}
+		var starts atomic.Int32
+		agent := &controllableAgent{startSessionFn: func(context.Context, string) (AgentSession, error) {
+			if starts.Add(1) == 1 {
+				return sess1, nil
+			}
+			return sess2, nil
+		}}
+		e := NewEngine("test", agent, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangChinese)
+		e.cancelledTurnTimeout = 120 * time.Millisecond
+		e.cancelledTurnPoll = 10 * time.Millisecond
+		t.Cleanup(func() { e.cancel() })
+
+		sk := "test:c5-followup:user"
+		send := func(text string) {
+			e.ReceiveMessage(p, &Message{SessionKey: sk, Platform: "test", UserID: "user", Content: text, ReplyCtx: "ctx"})
+		}
+		wait := func(what string, cond func() bool) {
+			t.Helper()
+			deadline := time.Now().Add(3 * time.Second)
+			for !cond() {
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for %s; sent=%q", what, p.getSent())
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+
+		// Action 1: start a turn.
+		send("run long job")
+		select {
+		case <-sess1.prompts:
+		case <-time.After(3 * time.Second):
+			t.Fatal("sess1 never received initial prompt")
+		}
+		wait("turn running", func() bool {
+			e.interactiveMu.Lock()
+			st := e.interactiveStates[sk]
+			e.interactiveMu.Unlock()
+			return st != nil && st.work() == workTurn
+		})
+		sidBefore := e.sessions.GetOrCreateActive(sk).ID
+
+		// Action 2: user runs /stop and sees stop confirmation.
+		send("/stop")
+		wait("stop reply", func() bool {
+			return strings.Contains(strings.Join(p.getSent(), "\n"), e.i18n.T(MsgExecutionStopped))
+		})
+
+		// Action 3: user immediately sends a follow-up before the cancel timeout.
+		p.clearSent()
+		send("do something else")
+
+		select {
+		case got := <-sess2.prompts:
+			if !strings.Contains(got, "do something else") {
+				t.Fatalf("sess2 prompt = %q, want follow-up text", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("follow-up was never delivered after cancel timeout; sent=%q", p.getSent())
+		}
+		sess2.events <- Event{Type: EventResult, Content: "done with new task", Done: true}
+		wait("follow-up reply", func() bool {
+			return strings.Contains(strings.Join(p.getSent(), "\n"), "done with new task")
+		})
+		if strings.Contains(strings.Join(p.getSent(), "\n"), "session reset") {
+			t.Fatalf("user saw session reset error after /stop; sent=%q", p.getSent())
+		}
+		if gotID := e.sessions.GetOrCreateActive(sk).ID; gotID != sidBefore {
+			t.Fatalf("active session changed %s → %s", sidBefore, gotID)
+		}
+	})
 }
 
 // CUJ-C6 · /mode switches permission mode; verified via i18n reply text.

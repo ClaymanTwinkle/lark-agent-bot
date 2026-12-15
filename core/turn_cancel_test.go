@@ -304,3 +304,154 @@ func TestRecall_CancelsTurnWithoutReplying(t *testing.T) {
 		t.Errorf("agent sessions started = %d, want 1", n)
 	}
 }
+
+// Regression test: when /stop cancels a turn via TurnCanceller and the user
+// immediately sends follow-up messages before the cancelled turn times out,
+// the timeout fallback must hand those post-/stop messages over to the fresh
+// session instead of dropping them with "session reset".
+func TestStop_PostStopMessagesDispatchedWhenCancelledTurnTimesOut(t *testing.T) {
+	sess1 := newCancellableSession("agent-1")
+	sess1.silent = true // simulates an agent that never ends the turn after CancelTurn
+	sess2 := newCancellableSession("agent-1")
+
+	plat := &stubPlatformEngine{n: "test"}
+	key := "test:cancel-timeout-handoff:user"
+	var starts atomic.Int32
+	var resumedIDs []string
+	var mu sync.Mutex
+	agent := &controllableAgent{startSessionFn: func(_ context.Context, resumeID string) (AgentSession, error) {
+		mu.Lock()
+		resumedIDs = append(resumedIDs, resumeID)
+		mu.Unlock()
+		if starts.Add(1) == 1 {
+			return sess1, nil
+		}
+		return sess2, nil
+	}}
+	engine := NewEngine("test", agent, []Platform{plat}, "", LangEnglish)
+	engine.cancelledTurnTimeout = 150 * time.Millisecond
+	engine.cancelledTurnPoll = 10 * time.Millisecond
+	t.Cleanup(func() { engine.cancel() })
+
+	env := &cancelEnv{t: t, engine: engine, plat: plat, sess: sess1, key: key}
+
+	// 1. Start a running turn on sess1 and send /stop.
+	env.startTurn("slow task")
+	env.userSends("/stop")
+	env.waitFor("stop confirmation", func() bool { return env.sentContains(engine.i18n.T(MsgExecutionStopped)) })
+
+	// 2. User immediately sends two follow-up messages before the 150ms cancel timeout.
+	plat.clearSent()
+	env.userSendsID("after stop 1", "m-after-1")
+	env.userSendsID("after stop 2", "m-after-2")
+
+	// 3. Cancel timeout closes sess1 and dispatches the post-/stop messages on sess2.
+	env.waitFor("sess1 closed after cancel timeout", sess1.isClosed)
+
+	select {
+	case p := <-sess2.prompts:
+		if !strings.Contains(p, "after stop 1") {
+			t.Fatalf("sess2 first prompt = %q, want after stop 1", p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("post-/stop message was never dispatched to replacement session; sent=%q", plat.getSent())
+	}
+	sess2.events <- Event{Type: EventResult, Content: "reply 1", Done: true}
+	env.waitFor("reply 1", func() bool { return env.sentContains("reply 1") })
+
+	select {
+	case p := <-sess2.prompts:
+		if !strings.Contains(p, "after stop 2") {
+			t.Fatalf("sess2 second prompt = %q, want after stop 2", p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("second post-/stop message was never dispatched; sent=%q", plat.getSent())
+	}
+	sess2.events <- Event{Type: EventResult, Content: "reply 2", Done: true}
+	env.waitFor("reply 2", func() bool { return env.sentContains("reply 2") })
+
+	if env.sentContains("session reset") {
+		t.Fatalf("post-/stop messages got dropped with session reset; sent=%q", plat.getSent())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(resumedIDs) != 2 || resumedIDs[1] != "agent-1" {
+		t.Errorf("startSession resumeIDs = %v, want [\"\" \"agent-1\"]", resumedIDs)
+	}
+}
+
+// Regression test: when a user queues a follow-up message right after /stop
+// and the cancelled turn ends cleanly via EventResult (so processTurnEvents
+// immediately picks up the queued message inside the same turn loop),
+// awaitCancelledTurn must recognize the cancelled turn has ended and must NOT
+// kill the session while the follow-up turn is still running.
+func TestStop_QueuedFollowUpNotKilledByPreviousCancelTimeout(t *testing.T) {
+	sess := newCancellableSession("agent-1")
+	sess.silent = true // we release Turn 1's EventResult manually after M2 is queued
+	env := newCancelEnv(t, sess)
+	env.engine.cancelledTurnTimeout = 180 * time.Millisecond
+	env.engine.cancelledTurnPoll = 10 * time.Millisecond
+
+	env.startTurn("first task")
+	env.userSends("/stop")
+	env.waitFor("CancelTurn called", func() bool { return sess.cancels.Load() == 1 })
+
+	// Queue M2 while Turn 1 is still winding down.
+	env.userSendsID("follow up task", "m-followup")
+	env.waitFor("follow-up queued", func() bool {
+		env.engine.interactiveMu.Lock()
+		st := env.engine.interactiveStates[env.key]
+		env.engine.interactiveMu.Unlock()
+		if st == nil {
+			return false
+		}
+		st.mu.Lock()
+		n := len(st.pendingMessages)
+		st.mu.Unlock()
+		return n == 1
+	})
+
+	// Turn 1 now ends cleanly; the event loop immediately starts M2 inline.
+	sess.events <- Event{Type: EventResult, Done: true}
+	select {
+	case p := <-sess.prompts:
+		if !strings.Contains(p, "follow up task") {
+			t.Fatalf("second prompt = %q, want follow up task", p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued follow-up prompt never sent to agent")
+	}
+
+	// Let the follow-up turn run longer than cancelledTurnTimeout.
+	time.Sleep(260 * time.Millisecond)
+	if sess.isClosed() {
+		t.Fatalf("awaitCancelledTurn killed the session while the follow-up turn was running; sent=%q", env.plat.getSent())
+	}
+
+	sess.events <- Event{Type: EventResult, Content: "follow up answer", Done: true}
+	env.waitFor("follow up answer", func() bool { return env.sentContains("follow up answer") })
+}
+
+// A second /stop while the first cancelled turn still has not ended escalates
+// to closing the session immediately rather than waiting another timeout.
+func TestStop_SecondStopEscalatesToSessionClose(t *testing.T) {
+	sess := newCancellableSession("agent-1")
+	sess.silent = true
+	env := newCancelEnv(t, sess)
+	env.engine.cancelledTurnTimeout = 5 * time.Second
+	env.engine.cancelledTurnPoll = 10 * time.Millisecond
+
+	env.startTurn("stuck task")
+	env.userSends("/stop")
+	env.waitFor("first CancelTurn", func() bool { return sess.cancels.Load() == 1 })
+	if sess.isClosed() {
+		t.Fatal("first /stop closed the session before timeout")
+	}
+
+	// Second /stop while the turn is still cancelling must close immediately.
+	env.userSends("/stop")
+	env.waitFor("session closed on second /stop", sess.isClosed)
+	if sess.cancels.Load() != 1 {
+		t.Errorf("CancelTurn called %d times, want 1 (second /stop should close directly)", sess.cancels.Load())
+	}
+}

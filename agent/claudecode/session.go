@@ -729,11 +729,27 @@ func resultSubtype(raw map[string]any) string {
 	return ""
 }
 
+// isSubagentEvent reports whether a stream-json line belongs to a subagent
+// rather than the main session. Claude Code tags assistant/user messages
+// produced inside a subagent (foreground or background) with the parent
+// Agent tool's tool_use_id; main-session events omit it or set it to null.
+func isSubagentEvent(raw map[string]any) bool {
+	id, _ := raw["parent_tool_use_id"].(string)
+	return id != ""
+}
+
 func (cs *claudeSession) handleSystem(raw map[string]any) {
-	if model, ok := raw["model"].(string); ok && model != "" {
-		cs.activeModel.Store(model)
+	subagent := isSubagentEvent(raw)
+	if !subagent {
+		if model, ok := raw["model"].(string); ok && model != "" {
+			cs.activeModel.Store(model)
+		}
 	}
 	if subtype, _ := raw["subtype"].(string); subtype == "api_retry" {
+		if subagent {
+			slog.Debug("claudeSession: ignoring subagent api_retry", "parent_tool_use_id", raw["parent_tool_use_id"])
+			return
+		}
 		info := claudeRetryInfo(raw)
 		if info.Attempt == 0 {
 			slog.Warn("claudeSession: api_retry message without attempt; its shape may have changed", "raw", raw)
@@ -1101,6 +1117,10 @@ func asInt(v any) int {
 }
 
 func (cs *claudeSession) handleAssistant(raw map[string]any) {
+	if isSubagentEvent(raw) {
+		slog.Debug("claudeSession: ignoring subagent assistant event", "parent_tool_use_id", raw["parent_tool_use_id"])
+		return
+	}
 	msg, ok := raw["message"].(map[string]any)
 	if !ok {
 		return
@@ -1196,6 +1216,10 @@ func (cs *claudeSession) handleAssistant(raw map[string]any) {
 }
 
 func (cs *claudeSession) handleUser(raw map[string]any) {
+	if isSubagentEvent(raw) {
+		slog.Debug("claudeSession: ignoring subagent user event", "parent_tool_use_id", raw["parent_tool_use_id"])
+		return
+	}
 	msg, ok := raw["message"].(map[string]any)
 	if !ok {
 		return
@@ -1263,6 +1287,10 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 }
 
 func (cs *claudeSession) handleResult(raw map[string]any) {
+	if isSubagentEvent(raw) {
+		slog.Debug("claudeSession: ignoring subagent result event", "parent_tool_use_id", raw["parent_tool_use_id"])
+		return
+	}
 	var content string
 	if result, ok := raw["result"].(string); ok {
 		content = result
