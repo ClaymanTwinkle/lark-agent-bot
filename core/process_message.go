@@ -88,7 +88,10 @@ var (
 // The message is created at the turn's first tool call, or when a turn that
 // only thought ends with a reply; until then steps wait in memory. A turn
 // that only answers gets no message, and one that ends silent (NO_REPLY)
-// has its message deleted. If the platform cannot make one, or a call
+// has its message deleted. A held writer (turns no user message started,
+// such as scheduled ones) keeps every step in memory and creates the message
+// only when the turn ends with a reply, so a silent turn leaves nothing in
+// the chat, not even a recalled message. If the platform cannot make one, or a call
 // fails, the writer turns off and reports false from then on: the engine
 // then shows the rest of the turn the usual way.
 type processWriter struct {
@@ -96,6 +99,7 @@ type processWriter struct {
 	platform Platform
 	replyCtx any
 	i18n     *I18n
+	held     bool // create the message only when the turn ends
 
 	mu      sync.Mutex
 	state   processState
@@ -135,20 +139,28 @@ type processOpenTool struct {
 	name string
 }
 
-// newProcessWriter returns nil when process messages are off for this turn.
-// Only turns that answer a user's message get one: scheduled and the agent's
-// own turns often end silent, and their process is nobody's question.
-func (e *Engine) newProcessWriter(p Platform, replyCtx any, answersMessage bool) *processWriter {
-	if !e.display.ProcessMessage || p == nil || !answersMessage {
-		return nil
+// processMessageAvailable reports whether turns on p show their process in a
+// process message.
+func (e *Engine) processMessageAvailable(p Platform) bool {
+	if !e.display.ProcessMessage || p == nil {
+		return false
 	}
 	if _, ok := p.(ProcessMessageSender); !ok {
+		return false
+	}
+	_, off := e.processMessageOff.Load(p)
+	return !off
+}
+
+// newProcessWriter returns the turn's process writer, or nil when it shows
+// its process the usual way. A turn answering a user message fills its
+// message live; any other turn (scheduled, or started by the agent itself)
+// is held: see processWriter.
+func (e *Engine) newProcessWriter(p Platform, replyCtx any, answersMessage bool) *processWriter {
+	if !e.processMessageAvailable(p) {
 		return nil
 	}
-	if _, off := e.processMessageOff.Load(p); off {
-		return nil
-	}
-	return &processWriter{e: e, platform: p, replyCtx: replyCtx, i18n: e.i18n}
+	return &processWriter{e: e, platform: p, replyCtx: replyCtx, i18n: e.i18n, held: !answersMessage}
 }
 
 // Used reports whether the writer took any of this turn's process, so the
@@ -204,15 +216,15 @@ func (w *processWriter) Thinking(text string) bool {
 	return true
 }
 
-// ToolUse adds a tool call, creating the message if it is the first. False:
-// show it the usual way.
+// ToolUse adds a tool call, creating the message if it is the first (unless
+// held). False: show it the usual way.
 func (w *processWriter) ToolUse(name, input string) bool {
-	if w == nil || !w.ensureStarted() {
+	if w == nil || (!w.held && !w.ensureStarted()) {
 		return false
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.state != processActive {
+	if !w.takesToolsLocked() {
 		return false
 	}
 	w.takeWordsLocked()
@@ -235,7 +247,7 @@ func (w *processWriter) ToolResult(name, output string, failed bool) bool {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.state != processActive {
+	if !w.takesToolsLocked() {
 		return false
 	}
 	idx := -1
@@ -257,6 +269,12 @@ func (w *processWriter) ToolResult(name, output string, failed bool) bool {
 	return true
 }
 
+// takesToolsLocked reports whether tool events go into the writer: once the
+// message exists, or all along while held.
+func (w *processWriter) takesToolsLocked() bool {
+	return w.state == processActive || (w.held && w.state == processIdle)
+}
+
 func (w *processWriter) resultStepLocked(t processOpenTool, output string, failed bool) ProcessStep {
 	output = strings.TrimSpace(output)
 	if output == "" {
@@ -270,8 +288,8 @@ func (w *processWriter) resultStepLocked(t processOpenTool, output string, faile
 }
 
 // Finish ends the message and waits a little for that to reach the
-// platform, so it ends before the answer appears. A turn that only thought
-// gets its message now. Later calls, and Discard after it, do nothing. Safe
+// platform, so it ends before the answer appears. A turn that only thought,
+// or a held one, gets its message now. Later calls, and Discard after it, do nothing. Safe
 // on nil.
 func (w *processWriter) Finish(failed bool) {
 	if w == nil {
@@ -296,9 +314,9 @@ func (w *processWriter) close(end processEnd) {
 	w.closing.Do(func() {
 		w.mu.Lock()
 		w.words.Reset() // the words a turn ends with are its answer
-		thoughtOnly := w.state == processIdle && len(w.pending) > 0
+		waiting := w.state == processIdle && len(w.pending) > 0
 		w.mu.Unlock()
-		if thoughtOnly && end != processEndDelete {
+		if waiting && end != processEndDelete {
 			w.ensureStarted()
 		}
 
