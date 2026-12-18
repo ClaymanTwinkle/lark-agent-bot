@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -240,18 +241,65 @@ func TestProcessMessage_SilentThinkingOnlyTurnCreatesNothing(t *testing.T) {
 	}
 }
 
-func TestProcessMessage_TurnWithoutUserMessageCreatesNothing(t *testing.T) {
+func TestProcessMessage_ScheduledTurnGetsMessageAtEnd(t *testing.T) {
 	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
 	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
 
 	// Scheduled turns carry no message id.
 	runProcessTurn(t, e, p, "",
+		Event{Type: EventText, Content: "Checking load."},
 		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "uptime"},
-		Event{Type: EventResult, Content: "ok", Done: true},
+		Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "load 0.1"},
+		Event{Type: EventText, Content: "Load is fine."},
+		Event{Type: EventResult, Content: "Load is fine.", Done: true},
 	)
 
+	m := p.message(t)
+	want := []string{"p:Checking load.", "call:Bash(uptime)#t2", "result:Bash=load 0.1#t2"}
+	if got := m.summary(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("steps = %#v, want %#v", got, want)
+	}
+	if m.finished != 1 || m.failed || m.deleted {
+		t.Fatalf("finished=%d failed=%v deleted=%v, want done once", m.finished, m.failed, m.deleted)
+	}
+	if sent := p.getSent(); len(sent) != 1 || !strings.Contains(sent[0], "Load is fine.") || strings.Contains(sent[0], "Checking load.") {
+		t.Fatalf("sent = %#v, want only the answer", sent)
+	}
+}
+
+func TestProcessMessage_SilentScheduledTurnLeavesNothing(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
+
+	runProcessTurn(t, e, p, "",
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "uptime"},
+		Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "load 0.1"},
+		Event{Type: EventResult, Content: "NO_REPLY", Done: true},
+	)
+
+	// Not created then deleted: a deleted message still shows as recalled.
 	if n := p.createCount(); n != 0 {
 		t.Fatalf("creates = %d, want 0", n)
+	}
+	if sent := p.getSent(); len(sent) != 0 {
+		t.Fatalf("sent = %#v, want nothing", sent)
+	}
+}
+
+func TestProcessWriter_HeldCreatesOnlyWhenTurnEnds(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{ProcessMessage: true})
+	w := e.newProcessWriter(p, "ctx", false)
+
+	if !w.ToolUse("Bash", "uptime") || !w.ToolResult("Bash", "ok", false) {
+		t.Fatal("held writer refused tool events")
+	}
+	if n := p.createCount(); n != 0 {
+		t.Fatalf("creates before the end = %d, want 0", n)
+	}
+	w.Finish(false)
+	if got := p.message(t).summary(); len(got) != 2 {
+		t.Fatalf("steps = %#v, want the call and its result", got)
 	}
 }
 
@@ -485,5 +533,53 @@ func TestProcessMessage_AnswerOnlyTurnStillDeliversWholeAnswer(t *testing.T) {
 	}
 	if n := p.createCount(); n != 0 {
 		t.Fatalf("creates = %d, want 0", n)
+	}
+}
+
+func TestCmdQuiet_NotesProcessMessageOnlyWhileItIsUsed(t *testing.T) {
+	const note = "only changes scheduled tasks"
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		off      bool
+		wantNote bool
+	}{
+		{name: "in use", enabled: true, wantNote: true},
+		{name: "disabled", enabled: false},
+		{name: "unavailable on platform", enabled: true, off: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+			e := newProcessTestEngine(t, p, DisplayCfg{Mode: "full", ProcessMessage: tc.enabled})
+			if tc.off {
+				e.processMessageOff.Store(Platform(p), true)
+			}
+			e.cmdQuiet(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, nil)
+			sent := p.getSent()
+			if len(sent) != 1 {
+				t.Fatalf("sent = %#v, want one reply", sent)
+			}
+			if got := strings.Contains(sent[0], note); got != tc.wantNote {
+				t.Fatalf("reply = %q, note shown = %v, want %v", sent[0], got, tc.wantNote)
+			}
+		})
+	}
+}
+
+func TestProcessMessage_AnswerOnlyInResultEventIsDelivered(t *testing.T) {
+	// Some turns carry the answer only in the result event, with no text
+	// event after the last tool call.
+	for _, msgID := range []string{"m1", ""} {
+		p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+		e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
+		runProcessTurn(t, e, p, msgID,
+			Event{Type: EventText, Content: "Checking load."},
+			Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "uptime"},
+			Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "load 0.1"},
+			Event{Type: EventResult, Content: "Load is fine.", Done: true},
+		)
+		if sent := p.getSent(); len(sent) != 1 || !strings.Contains(sent[0], "Load is fine.") || strings.Contains(sent[0], "Checking load.") {
+			t.Fatalf("msgID %q: sent = %#v, want only the answer", msgID, sent)
+		}
 	}
 }

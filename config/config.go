@@ -226,7 +226,7 @@ const (
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
 	Mode                 *string `toml:"mode"`                   // "quiet" (default), "compact", or "full"
-	CardMode             *string `toml:"card_mode"`              // "legacy" (default) or "rich" (Card 2.0 Feishu)
+	CardMode             *string `toml:"card_mode"`              // "legacy" (default) or "rich" (Card 2.0 Feishu; deprecated)
 	ThinkingMessages     *bool   `toml:"thinking_messages"`      // whether thinking messages are shown; default true in full mode, false otherwise
 	ThinkingMaxLen       *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
 	ToolMaxLen           *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
@@ -1199,7 +1199,12 @@ func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 	}
 	if display.CardMode != nil {
 		switch strings.ToLower(strings.TrimSpace(*display.CardMode)) {
-		case "legacy", "rich":
+		case "legacy":
+		case "rich":
+			// The Feishu process message (process_message) shows each turn's
+			// thinking and tool calls natively; the rich card duplicates it.
+			slog.Warn("config: card_mode = \"rich\" is deprecated and will be removed in a later release; process_message shows each turn's thinking and tool calls instead",
+				"field", prefix+".card_mode")
 		default:
 			return fmt.Errorf("config: %s.card_mode must be \"legacy\" or \"rich\"", prefix)
 		}

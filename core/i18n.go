@@ -299,6 +299,7 @@ const (
 	MsgQuietOn                   MsgKey = "quiet_on"
 	MsgQuietOff                  MsgKey = "quiet_off"
 	MsgDisplayModeCompact        MsgKey = "display_mode_compact"
+	MsgQuietProcessMessageNote   MsgKey = "quiet_process_message_note"
 	MsgQuietGlobalOn             MsgKey = "quiet_global_on"
 	MsgQuietGlobalOff            MsgKey = "quiet_global_off"
 	MsgModeChanged               MsgKey = "mode_changed"
@@ -1523,6 +1524,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "📋 緊湊模式 — 隱藏思考和工具訊息，每段文字獨立發送。",
 		LangJapanese:           "📋 コンパクトモード — 思考・ツール非表示、テキストは個別に送信。",
 		LangSpanish:            "📋 Modo compacto — pensamiento/herramientas ocultos, cada segmento de texto enviado por separado.",
+	},
+	MsgQuietProcessMessageNote: {
+		LangEnglish:            "ℹ️ Replies to your messages show thinking and tool calls in the collapsible process message whatever this mode is; it only changes scheduled tasks and turns where the process message is unavailable.",
+		LangChinese:            "ℹ️ 回复你消息时，思考和工具调用都放在可折叠的过程消息里，不受这个模式影响；它只影响定时任务，以及过程消息用不了时的展示。",
+		LangTraditionalChinese: "ℹ️ 回覆你的訊息時，思考和工具調用都放在可摺疊的過程訊息裡，不受這個模式影響；它只影響定時任務，以及過程訊息無法使用時的顯示。",
+		LangJapanese:           "ℹ️ あなたのメッセージへの返信では、思考とツール実行はこのモードに関係なく折りたたみ式のプロセスメッセージに表示されます。このモードが影響するのは、スケジュールタスクと、プロセスメッセージが使えないときの表示だけです。",
+		LangSpanish:            "ℹ️ Al responder a tus mensajes, el pensamiento y las herramientas se muestran en el mensaje de proceso plegable sea cual sea este modo; solo afecta a las tareas programadas y a los turnos en los que el mensaje de proceso no está disponible.",
 	},
 	MsgQuietGlobalOn: {
 		LangEnglish:            "🔇 Global quiet mode ON — all sessions will hide thinking and tool progress.",

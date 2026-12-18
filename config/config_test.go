@@ -3756,3 +3756,17 @@ type = "claudecode"
 		t.Fatalf("agent.options.allowed_tools = %#v, want %#v", got, want)
 	}
 }
+
+func TestValidateDisplayConfig_WarnsRichCardModeIsDeprecated(t *testing.T) {
+	for _, mode := range []string{"rich", "legacy"} {
+		buf := captureSlog(t)
+		m := mode
+		if err := validateDisplayConfig("display", &DisplayConfig{CardMode: &m}); err != nil {
+			t.Fatalf("card_mode %q: %v", mode, err)
+		}
+		warned := strings.Contains(buf.String(), "deprecated")
+		if warned != (mode == "rich") {
+			t.Fatalf("card_mode %q: warned = %v, log = %q", mode, warned, buf.String())
+		}
+	}
+}

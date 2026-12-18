@@ -6092,10 +6092,12 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 						return
 					}
 				}
-			} else if toolCount > 0 && segmentStart > 0 {
+			} else if toolCount > 0 && segmentStart > 0 && !pw.Used() {
 				// When tool calls happened and prior text was already surfaced in segments,
 				// only send the unsent remainder. When tool progress is hidden, tool events don't surface
 				// side-channel messages and segmentStart stays 0, so keep normal finalize flow.
+				// The process message holds its earlier text instead: fullResponse
+				// is already the rest, and may come only with the result event.
 				sp.discard()
 				if segmentStart < len(textParts) {
 					unsent := strings.Join(textParts[segmentStart:], "")
@@ -10520,14 +10522,19 @@ func (e *Engine) cmdQuiet(p Platform, msg *Message, args []string) {
 		}
 	}
 
+	var reply string
 	switch newMode {
 	case "quiet":
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgQuietOn))
+		reply = e.i18n.T(MsgQuietOn)
 	case "compact":
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgDisplayModeCompact))
+		reply = e.i18n.T(MsgDisplayModeCompact)
 	default:
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgQuietOff))
+		reply = e.i18n.T(MsgQuietOff)
 	}
+	if e.processMessageAvailable(p) {
+		reply += "\n\n" + e.i18n.T(MsgQuietProcessMessageNote)
+	}
+	e.reply(p, msg.ReplyCtx, reply)
 }
 
 func (e *Engine) cmdTTS(p Platform, msg *Message, args []string) {
