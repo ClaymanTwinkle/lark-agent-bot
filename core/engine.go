@@ -5781,7 +5781,8 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
-			if len(textParts) > 0 && segmentStart == 0 && !(e.display.ToolMessages && !pw.Used()) {
+			// Tool progress is also hidden when the process message took it.
+			if len(textParts) > 0 && segmentStart == 0 && (!e.display.ToolMessages || pw.Used()) {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && len(textParts) > 0 {
 				fullResponse = strings.Join(textParts, "")
