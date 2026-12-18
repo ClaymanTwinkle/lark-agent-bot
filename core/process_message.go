@@ -162,6 +162,17 @@ func (w *processWriter) Used() bool {
 	return w.used
 }
 
+// Holding reports whether the process message is in charge of this turn's
+// progress, so agent text should not be previewed as it streams. Safe on nil.
+func (w *processWriter) Holding() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.state != processOff
+}
+
 // Text records agent text. It becomes a paragraph of the process only when a
 // thinking or tool event follows; the words a turn ends with are its answer.
 func (w *processWriter) Text(content string) {

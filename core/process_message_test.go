@@ -396,3 +396,94 @@ func TestToolResultFailed(t *testing.T) {
 		}
 	}
 }
+
+// processPreviewPlatform also streams previews, like Feishu does.
+type processPreviewPlatform struct {
+	processStubPlatform
+	previewMu sync.Mutex
+	previews  []string // every preview open and update, in order
+}
+
+func (p *processPreviewPlatform) SendPreviewStart(_ context.Context, _ any, content string) (any, error) {
+	p.previewMu.Lock()
+	defer p.previewMu.Unlock()
+	p.previews = append(p.previews, content)
+	return "preview-1", nil
+}
+
+func (p *processPreviewPlatform) UpdateMessage(_ context.Context, _ any, content string) error {
+	p.previewMu.Lock()
+	defer p.previewMu.Unlock()
+	p.previews = append(p.previews, content)
+	return nil
+}
+
+func (p *processPreviewPlatform) getPreviews() []string {
+	p.previewMu.Lock()
+	defer p.previewMu.Unlock()
+	return append([]string(nil), p.previews...)
+}
+
+func newProcessPreviewEngine(t *testing.T, processMessage bool) (*Engine, *processPreviewPlatform) {
+	t.Helper()
+	p := &processPreviewPlatform{processStubPlatform: processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: processMessage})
+	e.SetStreamPreviewCfg(StreamPreviewCfg{Enabled: true, IntervalMs: 0, MinDeltaChars: 1, MaxChars: 2000})
+	return e, p
+}
+
+var narratedTurn = []Event{
+	{Type: EventText, Content: "Checking the repository status first, then I will read the file."},
+	{Type: EventToolUse, ToolName: "Bash", ToolInput: "git status"},
+	{Type: EventToolResult, ToolName: "Bash", ToolResult: "clean"},
+	{Type: EventText, Content: "The tree is clean and nothing is pending."},
+	{Type: EventResult, Content: "The tree is clean and nothing is pending.", Done: true},
+}
+
+func TestProcessMessage_NarrationIsNotPreviewedNorRepeatedInAnswer(t *testing.T) {
+	e, p := newProcessPreviewEngine(t, true)
+	runProcessTurn(t, e, p, "m1", narratedTurn...)
+
+	if previews := p.getPreviews(); len(previews) != 0 {
+		t.Fatalf("previews = %#v, want none while the process message is in charge", previews)
+	}
+	sent := p.getSent()
+	if len(sent) != 1 || !strings.Contains(sent[0], "The tree is clean") || strings.Contains(sent[0], "Checking the repository") {
+		t.Fatalf("sent = %#v, want only the last segment as the answer", sent)
+	}
+	if got := p.message(t).summary(); len(got) == 0 || got[0] != "p:Checking the repository status first, then I will read the file." {
+		t.Fatalf("steps = %#v, want the narration as the first paragraph", got)
+	}
+}
+
+func TestProcessMessage_OffKeepsQuietPreviewOfWholeTurn(t *testing.T) {
+	// Control for the test above: without process messages the same turn is
+	// previewed and the answer carries all of its text.
+	e, p := newProcessPreviewEngine(t, false)
+	runProcessTurn(t, e, p, "m1", narratedTurn...)
+
+	if previews := p.getPreviews(); len(previews) == 0 {
+		t.Fatal("no preview, want the usual quiet-mode preview")
+	}
+	all := strings.Join(append(p.getPreviews(), p.getSent()...), "\n")
+	if !strings.Contains(all, "Checking the repository") {
+		t.Fatalf("output = %q, want the narration in the quiet card", all)
+	}
+}
+
+func TestProcessMessage_AnswerOnlyTurnStillDeliversWholeAnswer(t *testing.T) {
+	e, p := newProcessPreviewEngine(t, true)
+	runProcessTurn(t, e, p, "m1",
+		Event{Type: EventText, Content: "Part one. "},
+		Event{Type: EventText, Content: "Part two."},
+		Event{Type: EventResult, Content: "Part one. Part two.", Done: true},
+	)
+
+	all := strings.Join(append(p.getPreviews(), p.getSent()...), "\n")
+	if !strings.Contains(all, "Part one. Part two.") {
+		t.Fatalf("output = %q, want the whole answer delivered", all)
+	}
+	if n := p.createCount(); n != 0 {
+		t.Fatalf("creates = %d, want 0", n)
+	}
+}
