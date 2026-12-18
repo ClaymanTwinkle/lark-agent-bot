@@ -226,7 +226,6 @@ const (
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
 	Mode                 *string `toml:"mode"`                   // "quiet" (default), "compact", or "full"
-	CardMode             *string `toml:"card_mode"`              // "legacy" (default) or "rich" (Card 2.0 Feishu; deprecated)
 	ThinkingMessages     *bool   `toml:"thinking_messages"`      // whether thinking messages are shown; default true in full mode, false otherwise
 	ThinkingMaxLen       *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
 	ToolMaxLen           *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
@@ -1070,26 +1069,6 @@ func EffectiveShell(cfg *Config, proj *ProjectConfig) (shell, flag, shellProfile
 	}
 }
 
-// EffectiveCardMode returns the card rendering mode for the project: "rich" (Feishu Card 2.0)
-// or "legacy" (default plain messages). Per-project overrides global.
-func EffectiveCardMode(cfg *Config, proj *ProjectConfig) string {
-	var projDisp *DisplayConfig
-	if proj != nil {
-		projDisp = proj.Display
-	}
-	if projDisp != nil && projDisp.CardMode != nil {
-		if m := strings.ToLower(strings.TrimSpace(*projDisp.CardMode)); m == "rich" || m == "legacy" {
-			return m
-		}
-	}
-	if cfg.Display.CardMode != nil {
-		if m := strings.ToLower(strings.TrimSpace(*cfg.Display.CardMode)); m == "rich" || m == "legacy" {
-			return m
-		}
-	}
-	return "legacy"
-}
-
 // EffectiveProcessMessage reports whether each turn's thinking and tool calls
 // go into one collapsible native message where the platform has one.
 // Resolution: project [display] > global [display] > default true.
@@ -1195,18 +1174,6 @@ func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 		case DisplayModeFull, DisplayModeCompact, DisplayModeQuiet:
 		default:
 			return fmt.Errorf("config: %s.mode must be \"full\", \"compact\", or \"quiet\"", prefix)
-		}
-	}
-	if display.CardMode != nil {
-		switch strings.ToLower(strings.TrimSpace(*display.CardMode)) {
-		case "legacy":
-		case "rich":
-			// The Feishu process message (process_message) shows each turn's
-			// thinking and tool calls natively; the rich card duplicates it.
-			slog.Warn("config: card_mode = \"rich\" is deprecated and will be removed in a later release; process_message shows each turn's thinking and tool calls instead",
-				"field", prefix+".card_mode")
-		default:
-			return fmt.Errorf("config: %s.card_mode must be \"legacy\" or \"rich\"", prefix)
 		}
 	}
 	if display.HistoryMaxLen != nil && *display.HistoryMaxLen < 0 {

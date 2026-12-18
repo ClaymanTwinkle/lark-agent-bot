@@ -222,6 +222,22 @@ func TestUnknownKeyHint(t *testing.T) {
 	}
 }
 
+func TestUnknownKeyHint_ExplainsRemovedCardMode(t *testing.T) {
+	for _, key := range []string{"display.card_mode", "projects.display.card_mode"} {
+		if got := unknownKeyHint(key); !strings.Contains(got, "card_mode was removed") {
+			t.Errorf("unknownKeyHint(%q) = %q, want the removal hint", key, got)
+		}
+	}
+	path := writeConfigFixture(t, projectTOML+"\n[projects.display]\ncard_mode = \"rich\"\n")
+	logs := captureSlog(t)
+	if _, err := Load(path); err != nil {
+		t.Fatalf("Load: %v (a removed key must not stop the bot starting)", err)
+	}
+	if out := logs.String(); !strings.Contains(out, "key=projects.display.card_mode") || !strings.Contains(out, "card_mode was removed") {
+		t.Fatalf("log lacks the removal hint:\n%s", out)
+	}
+}
+
 // saveConfig, the fallback when a writer cannot edit the file's lines,
 // rewrites the whole file from the Config struct; it must not delete keys the
 // struct does not have.
