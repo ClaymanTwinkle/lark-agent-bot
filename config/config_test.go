@@ -556,6 +556,46 @@ func TestEffectiveDisplayHideAgentFooter(t *testing.T) {
 	}
 }
 
+func TestEffectiveProcessMessage(t *testing.T) {
+	tru := true
+	fal := false
+
+	tests := []struct {
+		name string
+		cfg  Config
+		proj *ProjectConfig
+		want bool
+	}{
+		{name: "default true", cfg: Config{}, proj: &ProjectConfig{}, want: true},
+		{name: "no project", cfg: Config{}, proj: nil, want: true},
+		{name: "global false", cfg: Config{Display: DisplayConfig{ProcessMessage: &fal}}, proj: &ProjectConfig{}, want: false},
+		{
+			name: "project overrides global",
+			cfg:  Config{Display: DisplayConfig{ProcessMessage: &fal}},
+			proj: &ProjectConfig{Display: &DisplayConfig{ProcessMessage: &tru}},
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := EffectiveProcessMessage(&tt.cfg, tt.proj); got != tt.want {
+				t.Fatalf("EffectiveProcessMessage = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProcessMessageParsesFromTOML(t *testing.T) {
+	var cfg Config
+	if _, err := toml.Decode("[display]\nprocess_message = false\n", &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Display.ProcessMessage == nil || *cfg.Display.ProcessMessage {
+		t.Fatalf("process_message = %v, want false", cfg.Display.ProcessMessage)
+	}
+}
+
 func TestValidateProjectDisplayConfig(t *testing.T) {
 	mode := "verbose"
 	cardMode := "modern"

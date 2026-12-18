@@ -1,0 +1,398 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// processStubPlatform records process messages next to the usual sends.
+type processStubPlatform struct {
+	stubPlatformEngine
+	startErr  error
+	appendErr error
+
+	pmu      sync.Mutex
+	creates  int
+	messages []*processStubMessage
+}
+
+func (p *processStubPlatform) StartProcessMessage(_ context.Context, _ any) (ProcessMessage, error) {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	p.creates++
+	if p.startErr != nil {
+		return nil, p.startErr
+	}
+	m := &processStubMessage{appendErr: p.appendErr}
+	p.messages = append(p.messages, m)
+	return m, nil
+}
+
+func (p *processStubPlatform) createCount() int {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	return p.creates
+}
+
+func (p *processStubPlatform) message(t *testing.T) *processStubMessage {
+	t.Helper()
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	if len(p.messages) != 1 {
+		t.Fatalf("process messages = %d, want 1", len(p.messages))
+	}
+	return p.messages[0]
+}
+
+type processStubMessage struct {
+	appendErr error
+
+	mu       sync.Mutex
+	steps    []ProcessStep
+	finished int
+	failed   bool
+	deleted  bool
+}
+
+func (m *processStubMessage) Append(_ context.Context, steps []ProcessStep) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.appendErr != nil {
+		return m.appendErr
+	}
+	m.steps = append(m.steps, steps...)
+	return nil
+}
+
+func (m *processStubMessage) Finish(_ context.Context, failed bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.finished++
+	m.failed = failed
+	return nil
+}
+
+func (m *processStubMessage) Delete(_ context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deleted = true
+	return nil
+}
+
+// summary renders the steps as "kind:text" lines for compact assertions.
+func (m *processStubMessage) summary() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for _, s := range m.steps {
+		switch s.Kind {
+		case ProcessStepParagraph:
+			out = append(out, "p:"+s.Text)
+		case ProcessStepToolCall:
+			out = append(out, fmt.Sprintf("call:%s(%s)#%s", s.ToolName, s.ToolInput, s.ID))
+		case ProcessStepToolResult:
+			out = append(out, fmt.Sprintf("result:%s=%s#%s", s.ToolName, s.Text, s.ID))
+		}
+	}
+	return out
+}
+
+func newProcessTestEngine(t *testing.T, p Platform, display DisplayCfg) *Engine {
+	t.Helper()
+	old := processFlushInterval
+	processFlushInterval = 10 * time.Millisecond
+	t.Cleanup(func() { processFlushInterval = old })
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDisplayConfig(display)
+	return e
+}
+
+// runProcessTurn feeds events through processInteractiveEvents as one turn
+// answering a user message.
+func runProcessTurn(t *testing.T, e *Engine, p Platform, msgID string, events ...Event) {
+	t.Helper()
+	sessionKey := "test:" + t.Name()
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-" + t.Name())
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+	for _, ev := range events {
+		agentSession.events <- ev
+	}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, msgID, time.Now(), nil, nil, state.replyCtx, 0)
+}
+
+func equalLines(a, b []string) bool {
+	return strings.Join(a, "\n") == strings.Join(b, "\n")
+}
+
+func TestProcessMessage_TurnWithToolsFillsMessageAndKeepsAnswerSeparate(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true, ToolMessages: true, ThinkingMessages: true})
+
+	runProcessTurn(t, e, p, "m1",
+		Event{Type: EventThinking, Content: "Need to look at the repo."},
+		Event{Type: EventText, Content: "Checking status."},
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "git status"},
+		Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "clean"},
+		Event{Type: EventToolUse, ToolName: "Read", ToolInput: "main.go"},
+		Event{Type: EventText, Content: "All good."},
+		Event{Type: EventResult, Content: "All good.", Done: true},
+	)
+
+	m := p.message(t)
+	want := []string{
+		"p:Need to look at the repo.",
+		"p:Checking status.",
+		"call:Bash(git status)#t3",
+		"result:Bash=clean#t3",
+		"call:Read(main.go)#t4",
+		"result:Read=No output#t4", // never got a result: settled when the turn ended
+	}
+	if got := m.summary(); !equalLines(got, want) {
+		t.Fatalf("steps =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if m.finished != 1 || m.failed {
+		t.Fatalf("finished=%d failed=%v, want one normal finish", m.finished, m.failed)
+	}
+	// Thinking and tool calls are not also sent as messages; the answer is.
+	sent := p.getSent()
+	if len(sent) != 1 || !strings.Contains(sent[0], "All good.") {
+		t.Fatalf("sent = %#v, want only the answer", sent)
+	}
+	for _, s := range sent {
+		if strings.Contains(s, "git status") || strings.Contains(s, "Need to look") {
+			t.Fatalf("process leaked into a message: %q", s)
+		}
+	}
+}
+
+func TestProcessMessage_AnswerOnlyTurnCreatesNothing(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
+
+	runProcessTurn(t, e, p, "m1",
+		Event{Type: EventText, Content: "Hi."},
+		Event{Type: EventResult, Content: "Hi.", Done: true},
+	)
+
+	if n := p.createCount(); n != 0 {
+		t.Fatalf("creates = %d, want 0", n)
+	}
+}
+
+func TestProcessMessage_ThinkingOnlyTurnGetsMessageAtEnd(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
+
+	runProcessTurn(t, e, p, "m1",
+		Event{Type: EventThinking, Content: "Simple question."},
+		Event{Type: EventText, Content: "42."},
+		Event{Type: EventResult, Content: "42.", Done: true},
+	)
+
+	m := p.message(t)
+	if got := m.summary(); !equalLines(got, []string{"p:Simple question."}) {
+		t.Fatalf("steps = %#v", got)
+	}
+	if m.finished != 1 {
+		t.Fatalf("finished = %d, want 1", m.finished)
+	}
+}
+
+func TestProcessMessage_SilentTurnDeletesMessage(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
+
+	runProcessTurn(t, e, p, "m1",
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "uptime"},
+		Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "load 0.1"},
+		Event{Type: EventText, Content: "NO_REPLY"},
+		Event{Type: EventResult, Content: "NO_REPLY", Done: true},
+	)
+
+	m := p.message(t)
+	if !m.deleted || m.finished != 0 {
+		t.Fatalf("deleted=%v finished=%d, want deleted and not finished", m.deleted, m.finished)
+	}
+	if sent := p.getSent(); len(sent) != 0 {
+		t.Fatalf("sent = %#v, want nothing", sent)
+	}
+}
+
+func TestProcessMessage_SilentThinkingOnlyTurnCreatesNothing(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
+
+	runProcessTurn(t, e, p, "m1",
+		Event{Type: EventThinking, Content: "Not for me."},
+		Event{Type: EventText, Content: "NO_REPLY"},
+		Event{Type: EventResult, Content: "NO_REPLY", Done: true},
+	)
+
+	if n := p.createCount(); n != 0 {
+		t.Fatalf("creates = %d, want 0", n)
+	}
+}
+
+func TestProcessMessage_TurnWithoutUserMessageCreatesNothing(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
+
+	// Scheduled turns carry no message id.
+	runProcessTurn(t, e, p, "",
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "uptime"},
+		Event{Type: EventResult, Content: "ok", Done: true},
+	)
+
+	if n := p.createCount(); n != 0 {
+		t.Fatalf("creates = %d, want 0", n)
+	}
+}
+
+func TestProcessMessage_DisabledUsesUsualDisplay(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "full", ToolMessages: true, ToolMaxLen: 500})
+
+	runProcessTurn(t, e, p, "m1",
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "uptime"},
+		Event{Type: EventResult, Content: "ok", Done: true},
+	)
+
+	if n := p.createCount(); n != 0 {
+		t.Fatalf("creates = %d, want 0", n)
+	}
+	if sent := strings.Join(p.getSent(), "\n"); !strings.Contains(sent, "uptime") {
+		t.Fatalf("sent = %q, want the usual tool message", sent)
+	}
+}
+
+func TestProcessMessage_UnavailablePlatformFallsBackAndIsNotAskedAgain(t *testing.T) {
+	p := &processStubPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "test"},
+		startErr:           fmt.Errorf("no scope: %w", ErrProcessMessageUnavailable),
+	}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "full", ProcessMessage: true, ToolMessages: true, ToolMaxLen: 500})
+
+	runProcessTurn(t, e, p, "m1",
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "uptime"},
+		Event{Type: EventResult, Content: "ok", Done: true},
+	)
+	if sent := strings.Join(p.getSent(), "\n"); !strings.Contains(sent, "uptime") {
+		t.Fatalf("sent = %q, want the usual tool message after the failed create", sent)
+	}
+	runProcessTurn(t, e, p, "m2",
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "date"},
+		Event{Type: EventResult, Content: "ok", Done: true},
+	)
+	if n := p.createCount(); n != 1 {
+		t.Fatalf("creates = %d, want 1 (not asked again)", n)
+	}
+}
+
+func TestProcessMessage_OtherCreateErrorRetriesNextTurn(t *testing.T) {
+	p := &processStubPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "test"},
+		startErr:           errors.New("busy"),
+	}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
+
+	runProcessTurn(t, e, p, "m1",
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "uptime"},
+		Event{Type: EventResult, Content: "ok", Done: true},
+	)
+	runProcessTurn(t, e, p, "m2",
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "date"},
+		Event{Type: EventResult, Content: "ok", Done: true},
+	)
+	if n := p.createCount(); n != 2 {
+		t.Fatalf("creates = %d, want 2", n)
+	}
+}
+
+func TestProcessWriter_AppendFailureTurnsWriterOff(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, appendErr: errors.New("boom")}
+	e := newProcessTestEngine(t, p, DisplayCfg{ProcessMessage: true})
+	w := e.newProcessWriter(p, "ctx", true)
+
+	if !w.ToolUse("Bash", "ls") {
+		t.Fatal("first ToolUse = false, want true")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for w.ToolUse("Bash", "pwd") {
+		if time.Now().After(deadline) {
+			t.Fatal("writer still on after a failed append")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	w.Finish(false)
+	m := p.message(t)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.finished != 1 || !m.failed {
+		t.Fatalf("finished=%d failed=%v, want the message ended as failed", m.finished, m.failed)
+	}
+}
+
+func TestProcessMessage_ErrorEndsMessageAsFailed(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
+
+	runProcessTurn(t, e, p, "m1",
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "make"},
+		Event{Type: EventError, Error: errors.New("agent crashed")},
+	)
+
+	m := p.message(t)
+	if m.finished != 1 || !m.failed {
+		t.Fatalf("finished=%d failed=%v, want failed finish", m.finished, m.failed)
+	}
+}
+
+func TestProcessWriter_ToolResultsPairByName(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{ProcessMessage: true})
+	w := e.newProcessWriter(p, "ctx", true)
+
+	w.ToolUse("Read", "a.go")
+	w.ToolUse("Grep", "foo")
+	w.ToolResult("Grep", "", true)
+	w.ToolResult("Read", "package a", false)
+	w.Finish(false)
+
+	want := []string{
+		"call:Read(a.go)#t1",
+		"call:Grep(foo)#t2",
+		"result:Grep=" + e.i18n.T(MsgProcessToolFailed) + "#t2",
+		"result:Read=package a#t1",
+	}
+	if got := p.message(t).summary(); !equalLines(got, want) {
+		t.Fatalf("steps =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestToolResultFailed(t *testing.T) {
+	no, yes, zero, one := false, true, 0, 1
+	cases := []struct {
+		ev   Event
+		want bool
+	}{
+		{Event{}, false},
+		{Event{ToolSuccess: &no}, true},
+		{Event{ToolSuccess: &yes, ToolStatus: "failed"}, false},
+		{Event{ToolExitCode: &one}, true},
+		{Event{ToolExitCode: &zero}, false},
+		{Event{ToolStatus: "Failed"}, true},
+		{Event{ToolStatus: "completed"}, false},
+	}
+	for i, c := range cases {
+		if got := toolResultFailed(c.ev); got != c.want {
+			t.Errorf("case %d: got %v, want %v", i, got, c.want)
+		}
+	}
+}

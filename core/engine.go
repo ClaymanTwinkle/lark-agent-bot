@@ -355,6 +355,9 @@ type DisplayCfg struct {
 	ToolMessages     bool
 	HistoryMaxLen    *int // max runes for /history entries; nil = default, 0 = no truncation
 	HideAgentFooter  bool // strip model/token footer lines emitted as agent text
+	// ProcessMessage shows each turn's thinking and tool calls in one native,
+	// collapsible message on platforms that implement ProcessMessageSender.
+	ProcessMessage bool
 }
 
 // InstantReplyCfg controls the immediate confirmation reply sent when a message
@@ -378,6 +381,10 @@ type Engine struct {
 	sessions  *SessionManager
 	ctx       context.Context
 	cancel    context.CancelFunc
+
+	// processMessageOff holds the platforms that answered a process message
+	// create with ErrProcessMessageUnavailable; they are not asked again.
+	processMessageOff sync.Map
 
 	// Overrides of the /stop wait for a cancelled turn (see cancelTimings);
 	// zero means the default. Set only by tests, before use.
@@ -5008,7 +5015,14 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 
 	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
+	// pw shows the turn's thinking and tool calls in one native process
+	// message where the platform has one; while it is active the usual
+	// thinking/tool displays below stay quiet.
+	pw := e.newProcessWriter(state.platform, replyCtx, msgID != "" && at == nil)
 	state.mu.Unlock()
+	// Every way out of the turn ends the process message: a /stop counts as
+	// done, anything else that skips EventResult as failed.
+	defer func() { pw.Finish(!state.isStopped()) }()
 
 	// Send instant confirmation reply if enabled. The agent's own turn answers
 	// no message of the user's.
@@ -5250,9 +5264,13 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			if isEllipsisOnly(event.Content) {
 				break
 			}
+			showThinking := e.display.ThinkingMessages
+			if pw.Thinking(event.Content) {
+				showThinking = false
+			}
 			if hasRichCard {
 				// When thinking messages are suppressed, skip card creation.
-				if !e.display.ThinkingMessages {
+				if !showThinking {
 					break
 				}
 				if thinking := strings.TrimSpace(truncateIf(event.Content, e.display.ThinkingMaxLen)); thinking != "" {
@@ -5284,7 +5302,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			// When thinking messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
-			if !e.display.ThinkingMessages && len(textParts) > segmentStart {
+			if !showThinking && len(textParts) > segmentStart {
 				if e.display.Mode == "quiet" {
 					if sp.canPreview() && sp.appendSeparator("\n\n") {
 						textParts = append(textParts, "\n\n")
@@ -5305,7 +5323,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				}
 				silentHold = false
 			}
-			if e.display.ThinkingMessages && event.Content != "" {
+			if showThinking && event.Content != "" {
 				// Flush accumulated text segment before thinking display
 				previewActive := sp.canPreview()
 				if len(textParts) > segmentStart {
@@ -5333,9 +5351,13 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 
 		case EventToolUse:
 			toolCount++
+			showTools := e.display.ToolMessages
+			if pw.ToolUse(event.ToolName, event.ToolInput) {
+				showTools = false
+			}
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
-				if !e.display.ToolMessages {
+				if !showTools {
 					break
 				}
 				toolSteps = append(toolSteps, ToolStep{
@@ -5364,7 +5386,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			// When tool messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
-			if !e.display.ToolMessages && len(textParts) > segmentStart {
+			if !showTools && len(textParts) > segmentStart {
 				if e.display.Mode == "quiet" {
 					if sp.canPreview() && sp.appendSeparator("\n\n") {
 						textParts = append(textParts, "\n\n")
@@ -5385,7 +5407,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				}
 				silentHold = false
 			}
-			if e.display.ToolMessages {
+			if showTools {
 				// Flush accumulated text segment before tool display
 				previewActive := sp.canPreview()
 				if len(textParts) > segmentStart {
@@ -5434,6 +5456,9 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			}
 
 		case EventToolResult:
+			if pw.ToolResult(event.ToolName, toolResultOutput(event), toolResultFailed(event)) {
+				break
+			}
 			if e.display.ToolMessages {
 				result := strings.TrimSpace(event.ToolResult)
 				if result == "" {
@@ -5486,6 +5511,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				content = stripAgentFooterLines(content)
 			}
 			if content != "" && !isEllipsisOnly(content) {
+				pw.Text(content)
 				// Pre-compute silentHold transition including this chunk so the
 				// rich-card path doesn't leak a preview that gets recalled at
 				// end-of-stream when the text resolves to bare NO_REPLY (Lark
@@ -5755,7 +5781,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
-			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
+			if len(textParts) > 0 && segmentStart == 0 && !(e.display.ToolMessages && !pw.Used()) {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && len(textParts) > 0 {
 				fullResponse = strings.Join(textParts, "")
@@ -5881,6 +5907,14 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 						cleanResponse = stripped
 					}
 				}
+			}
+
+			// End the process message before the answer goes out; a silent
+			// turn leaves nothing behind.
+			if isSilent {
+				pw.Discard()
+			} else {
+				pw.Finish(false)
 			}
 
 			if !isSilent {
@@ -6303,6 +6337,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 
 		case EventError:
 			cp.Finalize(ProgressCardStateFailed)
+			pw.Finish(true)
 			sp.discard()
 			state.mu.Lock()
 			state.turnCancelled, state.turnCancelSilent = false, false

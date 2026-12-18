@@ -546,6 +546,7 @@ func runBot(rootOpts rootCLIOptions, logWriter io.Writer, logCloser io.Closer, o
 				ToolMessages:     tool,
 				HistoryMaxLen:    &historyMaxLen,
 				HideAgentFooter:  hideAgentFooter,
+				ProcessMessage:   config.EffectiveProcessMessage(cfg, &proj),
 			})
 		}
 
@@ -1813,6 +1814,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		ToolMessages:     tool,
 		HistoryMaxLen:    &historyMaxLen,
 		HideAgentFooter:  hideAgentFooter,
+		ProcessMessage:   config.EffectiveProcessMessage(cfg, proj),
 	})
 	result.DisplayUpdated = true
 
