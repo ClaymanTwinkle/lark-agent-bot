@@ -226,6 +226,11 @@ level = "info" # debug, info, warn, error
 #                                # 在助手回复底部显示类似 Codex 的状态行（默认 true 显示）
 # hide_agent_footer = false      # Strip standalone model/token footer lines emitted by agents (default: false)
 #                                # 过滤 agent 自己混入正文的模型/token 统计 footer 行（默认 false 不过滤）
+# process_message = true         # Show each turn's thinking and tool calls in one collapsible Feishu process
+#                                # message (message_cot), separate from the answer; falls back to the settings
+#                                # above when the app cannot use it (default: true)
+#                                # 把每轮的思考和工具调用放进一条可折叠的飞书过程消息（message_cot），答案照常单独发；
+#                                # 应用用不了这个接口时自动回退到上面的展示设置（默认 true）
 
 # Each [[projects]] entry can override these fields with its own
 # [projects.display] block, see Project 1 below.

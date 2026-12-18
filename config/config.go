@@ -235,6 +235,7 @@ type DisplayConfig struct {
 	ShowContextIndicator *bool   `toml:"show_context_indicator"` // whether the footer shows model, quota and "ctx N% used"; default true
 	ReplyFooter          *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
 	HideAgentFooter      *bool   `toml:"hide_agent_footer"`      // strip agent-emitted model/token footer lines; default false
+	ProcessMessage       *bool   `toml:"process_message"`        // show each turn's thinking and tool calls in one collapsible native message (Feishu message_cot); default true
 }
 
 // StreamPreviewConfig controls real-time streaming preview in IM.
@@ -1087,6 +1088,19 @@ func EffectiveCardMode(cfg *Config, proj *ProjectConfig) string {
 		}
 	}
 	return "legacy"
+}
+
+// EffectiveProcessMessage reports whether each turn's thinking and tool calls
+// go into one collapsible native message where the platform has one.
+// Resolution: project [display] > global [display] > default true.
+func EffectiveProcessMessage(cfg *Config, proj *ProjectConfig) bool {
+	if proj != nil && proj.Display != nil && proj.Display.ProcessMessage != nil {
+		return *proj.Display.ProcessMessage
+	}
+	if cfg.Display.ProcessMessage != nil {
+		return *cfg.Display.ProcessMessage
+	}
+	return true
 }
 
 // validatePermissive is like validate but skips the "at least one platform"
