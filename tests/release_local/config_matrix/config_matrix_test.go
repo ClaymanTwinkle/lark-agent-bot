@@ -43,7 +43,6 @@ attachment_send = "off"
 
 [display]
 mode = "quiet"
-card_mode = "rich"
 thinking_messages = true
 tool_messages = false
 
@@ -53,7 +52,6 @@ reset_on_idle_mins = 0
 
 [projects.display]
 mode = "full"
-card_mode = "legacy"
 thinking_messages = false
 tool_messages = true
 thinking_max_len = 111
@@ -97,9 +95,6 @@ app_secret = "secret"
 	if thinkingMax != 111 || toolMax != 222 {
 		t.Fatalf("max lens = %d/%d, want 111/222", thinkingMax, toolMax)
 	}
-	if got := config.EffectiveCardMode(cfg, proj); got != "legacy" {
-		t.Fatalf("card mode = %q, want project legacy override", got)
-	}
 }
 
 func TestReleaseConfig_DefaultsKeepAttachmentsAndQuietDisplay(t *testing.T) {
@@ -114,9 +109,6 @@ func TestReleaseConfig_DefaultsKeepAttachmentsAndQuietDisplay(t *testing.T) {
 	mode, thinking, tools, _, _, _, _, _ := config.EffectiveDisplay(cfg, &cfg.Projects[0])
 	if mode != config.DisplayModeQuiet || thinking || tools {
 		t.Fatalf("display = mode:%s thinking:%v tools:%v, want quiet/false/false", mode, thinking, tools)
-	}
-	if got := config.EffectiveCardMode(cfg, &cfg.Projects[0]); got != "legacy" {
-		t.Fatalf("card mode = %q, want default legacy", got)
 	}
 }
 
@@ -137,7 +129,6 @@ disabled_commands = ["restart", "shell"]
 
 [projects.display]
 mode = "quiet"
-card_mode = "rich"
 thinking_messages = false
 tool_messages = false
 
@@ -184,9 +175,6 @@ app_secret = "secret"
 	mode, thinking, tools, _, _, _, _, _ := config.EffectiveDisplay(cfg, proj)
 	if mode != config.DisplayModeQuiet || thinking || tools {
 		t.Fatalf("display = mode:%s thinking:%v tools:%v, want quiet/false/false", mode, thinking, tools)
-	}
-	if got := config.EffectiveCardMode(cfg, proj); got != "rich" {
-		t.Fatalf("card mode = %q, want rich", got)
 	}
 }
 

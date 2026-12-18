@@ -348,7 +348,6 @@ var RestartCh = make(chan RestartRequest, 1)
 // A value of -1 means "use default", 0 means "no truncation".
 type DisplayCfg struct {
 	Mode             string // "full" (default), "compact", or "quiet" — thinking/tool visibility
-	CardMode         string // "legacy" (default) or "rich" (Card 2.0 Feishu)
 	ThinkingMessages bool
 	ThinkingMaxLen   int // max runes for thinking preview; 0 = no truncation
 	ToolMaxLen       int // max runes for tool use preview; 0 = no truncation
@@ -958,7 +957,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		cancel:                cancel,
 		i18n:                  NewI18n(lang),
 		attachmentSendEnabled: true,
-		display:               DisplayCfg{Mode: "full", ThinkingMessages: true, ThinkingMaxLen: defaultThinkingMaxLen, ToolMaxLen: defaultToolMaxLen, ToolMessages: true, CardMode: "legacy"},
+		display:               DisplayCfg{Mode: "full", ThinkingMessages: true, ThinkingMaxLen: defaultThinkingMaxLen, ToolMaxLen: defaultToolMaxLen, ToolMessages: true},
 		commands:              NewCommandRegistry(),
 		skills:                NewSkillRegistry(),
 		aliases:               make(map[string]string),
@@ -4927,11 +4926,6 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 	toolCount := 0
 	waitStart := time.Now()
 	firstEventLogged := false
-	var toolSteps []ToolStep
-	var lastRichCardUpdate time.Time
-	var lastRichCardLen int
-	var cardMessageID any
-	var partialText string
 	triggerAutoCompress := false
 	pendingSend := sendDone
 
@@ -5222,26 +5216,6 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 		p := state.platform
 		state.mu.Unlock()
 
-		// main codebase has no per-session quiet flag; pr309 referenced
-		// sessionQuiet which we drop. e.display.ThinkingMessages /
-		// ToolMessages handle user-level quiet in the fallback branches.
-		richCardSupporter, hasRichCard := p.(RichCardSupporter)
-		// Card 2.0 rich-card path is opt-in via [display] mode = "rich".
-		// Default "legacy" keeps upstream behavior for all platforms.
-		if e.display.CardMode != "rich" {
-			hasRichCard = false
-		}
-		richMarkdownResolver, hasRichMarkdownResolver := p.(RichCardMarkdownResolver)
-		resolveRichCardMarkdown := func(markdown string, final bool) string {
-			if !hasRichMarkdownResolver || markdown == "" {
-				return markdown
-			}
-			return richMarkdownResolver.ResolveRichCardMarkdown(e.ctx, markdown, final)
-		}
-		buildResolvedRichCard := func(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, statusFooter string) string {
-			return richCardSupporter.BuildRichCard(status, title, steps, resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
-		}
-
 		switch event.Type {
 		case EventRetry:
 			if notifyRetry {
@@ -5256,9 +5230,6 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			textParts = nil
 			segmentStart = 0
 			silentHold = false
-			partialText = ""
-			lastRichCardUpdate = time.Time{}
-			lastRichCardLen = 0
 
 		case EventThinking:
 			if isEllipsisOnly(event.Content) {
@@ -5271,37 +5242,6 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				showThinking = false
 				segmentStart = len(textParts)
 				silentHold = false
-			}
-			if hasRichCard {
-				// When thinking messages are suppressed, skip card creation.
-				if !showThinking {
-					break
-				}
-				if thinking := strings.TrimSpace(truncateIf(event.Content, e.display.ThinkingMaxLen)); thinking != "" {
-					toolSteps = append(toolSteps, ToolStep{
-						Kind:    ToolStepKindThinking,
-						Name:    "Thinking",
-						Summary: thinking,
-						Done:    true,
-					})
-				}
-				if cardMessageID == nil {
-					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-					if starter, ok := p.(PreviewStarter); ok {
-						handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
-						if err != nil {
-							slog.Debug("rich card: failed to create initial thinking card", "platform", p.Name(), "error", err)
-						} else {
-							cardMessageID = handle
-						}
-					}
-				} else if updater, ok := p.(MessageUpdater); ok {
-					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-						slog.Debug("rich card: failed to update thinking card", "platform", p.Name(), "error", err)
-					}
-				}
-				break
 			}
 			// When thinking messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
@@ -5362,34 +5302,6 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				showTools = false
 				segmentStart = len(textParts)
 				silentHold = false
-			}
-			if hasRichCard {
-				// When tool messages are suppressed, skip card updates on tool events.
-				if !showTools {
-					break
-				}
-				toolSteps = append(toolSteps, ToolStep{
-					Kind:    ToolStepKindTool,
-					Name:    event.ToolName,
-					Summary: truncateIf(event.ToolInput, e.display.ToolMaxLen),
-				})
-				if cardMessageID == nil {
-					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-					if starter, ok := p.(PreviewStarter); ok {
-						handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
-						if err != nil {
-							slog.Debug("rich card: failed to create initial tool card", "platform", p.Name(), "error", err)
-						} else {
-							cardMessageID = handle
-						}
-					}
-				} else if updater, ok := p.(MessageUpdater); ok {
-					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-						slog.Debug("rich card: failed to update tool card", "platform", p.Name(), "error", err)
-					}
-				}
-				break
 			}
 			// When tool messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
@@ -5476,26 +5388,6 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 					result = truncateIf(result, e.display.ToolMaxLen)
 				}
 				if result != "" || event.ToolStatus != "" || event.ToolExitCode != nil || event.ToolSuccess != nil {
-					if hasRichCard {
-						toolSteps = mergeRichToolResult(toolSteps, event, result, e.display.ToolMaxLen)
-						if cardMessageID == nil {
-							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-							if starter, ok := p.(PreviewStarter); ok {
-								handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
-								if err != nil {
-									slog.Debug("rich card: failed to create tool-result card", "platform", p.Name(), "error", err)
-								} else {
-									cardMessageID = handle
-								}
-							}
-						} else if updater, ok := p.(MessageUpdater); ok {
-							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-								slog.Debug("rich card: failed to update tool-result card", "platform", p.Name(), "error", err)
-							}
-						}
-						break
-					}
 					resultMsg := e.formatToolResultEventFallback(event.ToolName, result, event.ToolStatus, event.ToolExitCode, event.ToolSuccess)
 					entry := ProgressCardEntry{
 						Kind:     ProgressEntryToolResult,
@@ -5532,90 +5424,15 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				silentHold = couldBeSilentPrefix(peekSegment)
 				releasedNow := prevHold && !silentHold
 
-				if len(textParts) == 0 {
-					if hasRichCard {
-						if cardMessageID == nil && !silentHold {
-							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-							if starter, ok := p.(PreviewStarter); ok {
-								handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
-								if err != nil {
-									slog.Debug("rich card: failed to create initial text card", "platform", p.Name(), "error", err)
-								} else {
-									cardMessageID = handle
-								}
-							}
-						}
-					} else if !silentHold && !pw.Holding() {
-						sp.setStatus(CardStatusWorking)
-					}
-				}
 				textParts = append(textParts, content)
-				partialText += content
-				if hasRichCard {
-					if !silentHold {
-						// Lazy creation: if we held during the first text events and
-						// only released this chunk, the initial-create branch above
-						// won't fire (textParts is non-empty by now). Build the card
-						// here using the accumulated partialText so the card emerges
-						// with the post-prefix content already in body.
-						if cardMessageID == nil {
-							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-							if starter, ok := p.(PreviewStarter); ok {
-								handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
-								if err != nil {
-									slog.Debug("rich card: failed to create deferred text card", "platform", p.Name(), "error", err)
-								} else {
-									cardMessageID = handle
-								}
-							}
-						}
-						// Throttle: cardkit-v1 streaming text path uses tighter limits (200ms / 20 chars)
-						// for smoother typewriter UX; full-card Patch fallback keeps the original 1500ms / 30 chars.
-						streamer, hasStreamer := p.(RichCardTextStreamer)
-						throttleDur := 1500 * time.Millisecond
-						throttleChars := 30
-						if hasStreamer && cardMessageID != nil {
-							throttleDur = 200 * time.Millisecond
-							throttleChars = 20
-						}
-						if cardMessageID != nil && (time.Since(lastRichCardUpdate) > throttleDur || len(partialText)-lastRichCardLen > throttleChars) {
-							// Prefer per-element streaming text update (cardkit-v1) when available;
-							// it engages Lark's native typewriter rendering. Falls back to
-							// full-card Patch on ErrNotSupported (handle without cardID) or any error.
-							streamed := false
-							if hasStreamer {
-								streamBody := resolveRichCardMarkdown(partialText, false)
-								if err := streamer.StreamRichCardText(e.ctx, cardMessageID, streamBody); err == nil {
-									lastRichCardUpdate = time.Now()
-									lastRichCardLen = len(partialText)
-									streamed = true
-								} else if !errors.Is(err, ErrNotSupported) {
-									slog.Debug("rich card: streaming text update failed, falling back to full Patch", "platform", p.Name(), "error", err)
-								}
-							}
-							if !streamed {
-								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-								if updater, ok := p.(MessageUpdater); ok {
-									if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err == nil {
-										lastRichCardUpdate = time.Now()
-										lastRichCardLen = len(partialText)
-									} else {
-										slog.Debug("rich card: failed to update text card", "platform", p.Name(), "error", err)
-									}
-								}
-							}
-						}
-					}
-				} else {
-					// While the process message is in charge, text is not
-					// previewed: until a process event follows it, it may be
-					// process or answer, and the answer goes out on its own.
-					if !silentHold && !pw.Holding() && sp.canPreview() {
-						if releasedNow {
-							sp.appendText(peekSegment) // flush all held chunks at once
-						} else {
-							sp.appendText(content)
-						}
+				// While the process message is in charge, text is not
+				// previewed: until a process event follows it, it may be
+				// process or answer, and the answer goes out on its own.
+				if !silentHold && !pw.Holding() && sp.canPreview() {
+					if releasedNow {
+						sp.appendText(peekSegment) // flush all held chunks at once
+					} else {
+						sp.appendText(content)
 					}
 				}
 			}
@@ -5947,12 +5764,8 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			// it via appendReplyFooter as a fallback. The default
 			// (non-CCD) reply footer keeps its existing inline behavior since
 			// it's a single short line that does not benefit from a separate
-			// card element. In rich mode, the inline-append fallback is
-			// suppressed — the rich card renders an equivalent statusFooter
-			// through BuildRichCard, so re-appending the legacy footer here
-			// would double-print model/ctx/workdir into the card body.
+			// card element.
 			var statusFooter string
-			var legacyStatusFooter string
 			if !isSilent {
 				// The session's own context report is exact; the turn's input
 				// tokens leave out cached tokens and assume a fixed window, so
@@ -5969,7 +5782,6 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 					statusFooter = status
 				} else if footer := e.buildReplyFooter(replyAgent, state.agentSession, workspaceDir, footerContext); footer != "" {
 					statusFooter = footer
-					legacyStatusFooter = footer
 				}
 			}
 			fullResponse = cleanResponse
@@ -6011,87 +5823,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				// sp.discard() clears previewMsgID so sp.needsDoneReaction() also returns false,
 				// preventing a stray done_emoji push.
 				sp.discard()
-				// Rich mode: cardMessageID is tracked independently of sp.previewMsgID,
-				// so sp.discard() doesn't reach it. Without explicit handling the rich
-				// card would stay frozen in "Working" / "Thinking" header state forever
-				// (no Done flip, no Patch).
-				//
-				// Determine the visible body to finalize the card with. partialText
-				// accumulates every EventText chunk this turn, so it captures any
-				// pre-NO_REPLY content the user already saw streaming (e.g. when the
-				// agent wrote "Hello\nNO_REPLY"). Strip the trailing NO_REPLY marker
-				// before rendering. If there is neither body nor tool history, the
-				// card has nothing visible worth keeping; delete to avoid an
-				// orphaned shell. Finalizing-in-place avoids the "撤回了一条消息"
-				// gray bar that DeletePreviewMessage would leave in Lark.
-				if hasRichCard && cardMessageID != nil {
-					silentBody := partialText
-					if stripped, ok := stripTrailingSilent(partialText); ok {
-						silentBody = strings.TrimRight(stripped, " \t\r\n")
-					}
-					if silentBody != "" || len(toolSteps) > 0 {
-						card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
-						if updater, ok := p.(MessageUpdater); ok {
-							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-								slog.Debug("rich card: failed to finalize card on silent reply", "platform", p.Name(), "error", err)
-							}
-						}
-					} else {
-						if cleaner, ok := p.(PreviewCleaner); ok {
-							if err := cleaner.DeletePreviewMessage(e.ctx, cardMessageID); err != nil {
-								slog.Debug("rich card: failed to delete card on silent reply", "platform", p.Name(), "error", err)
-							}
-						}
-					}
-					cardMessageID = nil
-				}
 				slog.Info("silent reply suppressed", "session", session.ID)
-			} else if hasRichCard {
-				parts := []string{fullResponse}
-				if splitter, ok := p.(MarkdownTableSplitter); ok {
-					parts = splitter.SplitMarkdownByTables(fullResponse, 5)
-				}
-				richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir)
-				if legacyStatusFooter != "" {
-					richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
-				}
-				finalBody := resolveRichCardMarkdown(parts[0], true)
-				finalCard := richCardSupporter.BuildRichCard(CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter)
-				if cardMessageID != nil {
-					// Forced final flush via cardkit-v1 streaming text update before
-					// flipping status to Done via full-card Patch. The throttle in the
-					// EventText path may have skipped the last <200ms / <20 chars; this
-					// catch-up keeps the typewriter rendering smooth all the way to the
-					// end. ErrNotSupported (no cardID) and any error are silent — the
-					// subsequent UpdateMessage will rewrite the body anyway.
-					if streamer, ok := p.(RichCardTextStreamer); ok {
-						if err := streamer.StreamRichCardText(e.ctx, cardMessageID, finalBody); err != nil && !errors.Is(err, ErrNotSupported) {
-							slog.Debug("rich card: final streaming flush failed (proceeding to full Patch)", "platform", p.Name(), "error", err)
-						}
-					}
-					if updater, ok := p.(MessageUpdater); ok {
-						if err := updater.UpdateMessage(e.ctx, cardMessageID, finalCard); err != nil {
-							slog.Debug("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
-							if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
-								slog.Error("failed to send rich card reply", "error", err)
-								return
-							}
-						}
-					}
-				} else {
-					if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
-						slog.Error("failed to send rich card reply", "error", err)
-						return
-					}
-				}
-				for _, overflow := range parts[1:] {
-					overflowBody := resolveRichCardMarkdown(overflow, true)
-					overflowCard := richCardSupporter.BuildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
-					if err := p.Send(e.ctx, replyCtx, overflowCard); err != nil {
-						slog.Error("failed to send overflow rich card", "error", err)
-						return
-					}
-				}
 			} else if toolCount > 0 && segmentStart > 0 && !pw.Used() {
 				// When tool calls happened and prior text was already surfaced in segments,
 				// only send the unsent remainder. When tool progress is hidden, tool events don't surface
@@ -6219,7 +5951,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 					stopTyping()
 					stopTyping = nil
 				}
-				if !held && !isSilent && !hasRichCard {
+				if !held && !isSilent {
 					if doneTI, ok := p.(TypingIndicatorDone); ok {
 						doneTI.AddDoneReaction(replyCtx)
 					}
@@ -6280,15 +6012,6 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				// it for the reply quote. Without this reassignment, msg2's
 				// reply would quote msg1's bubble.
 				replyCtx = queued.replyCtx
-				// Rich-mode per-turn state must reset too — otherwise EventText for
-				// the queued message would StreamRichCardText against the previous
-				// turn's cardID, overwriting that card's body with the new turn's
-				// content. Same risk for partialText/toolSteps leaking across turns.
-				cardMessageID = nil
-				toolSteps = nil
-				partialText = ""
-				lastRichCardUpdate = time.Time{}
-				lastRichCardLen = 0
 				queuedRenderer := func(content string) string {
 					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)
 				}
@@ -6343,8 +6066,8 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			}
 
 			// Add a "done" reaction after the final answer when supported. Skip
-			// silent turns and rich card mode (the card itself shows done status).
-			if !isSilent && !hasRichCard {
+			// silent turns.
+			if !isSilent {
 				if doneTI, ok := p.(TypingIndicatorDone); ok {
 					doneReaction = func() { doneTI.AddDoneReaction(replyCtx) }
 				}
@@ -6373,14 +6096,6 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			state.mu.Lock()
 			state.eventsNeedResync = true
 			state.mu.Unlock()
-			if hasRichCard && cardMessageID != nil {
-				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, partialText, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
-				if updater, ok := p.(MessageUpdater); ok {
-					if err := updater.UpdateMessage(e.ctx, cardMessageID, errCard); err != nil {
-						slog.Debug("rich card: failed to update error card", "platform", p.Name(), "error", err)
-					}
-				}
-			}
 			if event.Error != nil {
 				errMsg := event.Error.Error()
 				slog.Error("agent error", "error", event.Error)
@@ -6494,52 +6209,6 @@ channelClosed:
 	if crashed {
 		e.send(p, replyCtx, e.i18n.T(MsgAgentExitedMidTurn))
 	}
-}
-
-func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen int) []ToolStep {
-	toolName := strings.TrimSpace(event.ToolName)
-	if toolName == "" {
-		toolName = "Tool"
-	}
-
-	idx := -1
-	for i := len(steps) - 1; i >= 0; i-- {
-		if steps[i].Kind == ToolStepKindThinking {
-			continue
-		}
-		if strings.TrimSpace(steps[i].Name) == "" || strings.TrimSpace(steps[i].Name) == toolName {
-			idx = i
-			break
-		}
-	}
-	if idx == -1 {
-		summary := strings.TrimSpace(event.ToolInput)
-		if summary != "" {
-			summary = truncateIf(summary, maxLen)
-		}
-		steps = append(steps, ToolStep{
-			Kind:    ToolStepKindTool,
-			Name:    toolName,
-			Summary: summary,
-		})
-		idx = len(steps) - 1
-	}
-
-	if strings.TrimSpace(steps[idx].Name) == "" {
-		steps[idx].Name = toolName
-	}
-	if steps[idx].Kind == "" {
-		steps[idx].Kind = ToolStepKindTool
-	}
-	if strings.TrimSpace(steps[idx].Summary) == "" && strings.TrimSpace(event.ToolInput) != "" {
-		steps[idx].Summary = truncateIf(strings.TrimSpace(event.ToolInput), maxLen)
-	}
-	steps[idx].Result = result
-	steps[idx].Status = strings.TrimSpace(event.ToolStatus)
-	steps[idx].ExitCode = event.ToolExitCode
-	steps[idx].Success = event.ToolSuccess
-	steps[idx].Done = true
-	return steps
 }
 
 // notifyDroppedQueuedMessages drains pendingMessages from the state and
@@ -7613,140 +7282,6 @@ func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDi
 		return ""
 	}
 	return strings.Join(parts, " · ")
-}
-
-// composeRichStatusFooter assembles the multi-line statusFooter passed to
-// RichCardSupporter.BuildRichCard. Layout (skipping any empty line):
-//
-//	line 1: ⏱ <i18n elapsed>                                  (subject to e.replyFooterEnabled)
-//	line 2: model · 5h N% used · week N% used · ctx N% used  (subject to e.showContextIndicator)
-//	line 3: <workdir>                                         (subject to e.showWorkdirIndicator)
-//
-// Returns "" when the master replyFooterEnabled toggle is off, or while the
-// turn is still streaming (footer represents finalized turn metadata —
-// token counts aren't yet settled and a live-updating elapsed line creates
-// visual noise during streaming. Header status badge already signals "Working").
-func (e *Engine) composeRichStatusFooter(streaming bool, turnStart time.Time, agent Agent, session AgentSession, workspaceDir string) string {
-	if !e.replyFooterEnabled {
-		return ""
-	}
-	if streaming {
-		return ""
-	}
-	var lines []string
-
-	// Line 1: elapsed timer (now always the "done" form since streaming branch returned above)
-	lines = append(lines, formatElapsed(time.Since(turnStart), streaming, e.i18n.currentLang()))
-
-	// Line 2: model + effort + token usage detail + ctx %
-	if e.showContextIndicator {
-		usage := replyFooterSessionContextUsage(session)
-		model := replyFooterModel(session, agent)
-		effort := replyFooterReasoningEffort(session, agent)
-		if line := buildClaudeStatusLineFooter(model, effort, e.replyFooterQuotaText(session), usage, e.i18n); line != "" {
-			lines = append(lines, line)
-		} else if fallback := e.replyFooterUsageText(session, agent); fallback != "" {
-			// fallback for non-claudecode agents that still expose UsageReporter
-			parts := []string{}
-			if model != "" {
-				parts = append(parts, model)
-			}
-			if effort != "" {
-				parts = append(parts, effort)
-			}
-			parts = append(parts, fallback)
-			lines = append(lines, strings.Join(parts, " · "))
-		}
-	}
-
-	// Line 3: workdir
-	if e.showWorkdirIndicator {
-		if dir := replyFooterWorkDir(session, agent, workspaceDir); dir != "" {
-			lines = append(lines, dir)
-		}
-	}
-
-	return strings.Join(lines, "\n")
-}
-
-// buildClaudeStatusLineFooter renders the rich-card line-2 status detail:
-//
-//	claude-opus-4-7[1m] · xhigh · 5h 9% used · week 2% used · ctx 4% used
-//
-// Sections (each skipped when its data is missing):
-//   - model: from session GetModel() / agent.Name()
-//   - effort: reasoning_effort (Codex / Claude high/medium/low/xhigh/max)
-//   - quota: the session's 5-hour and weekly used % (see replyFooterQuotaText)
-//   - ctx: share of the context window used (see contextUsedPercent)
-//
-// Returns "" when usage is nil and no model is known.
-func buildClaudeStatusLineFooter(model, effort, quota string, usage *ContextUsage, i18n *I18n) string {
-	var parts []string
-	if model != "" {
-		parts = append(parts, model)
-	}
-	if effort != "" {
-		parts = append(parts, effort)
-	}
-	if quota != "" {
-		parts = append(parts, quota)
-	}
-	if ctx := replyFooterContextText(usage, i18n); ctx != "" {
-		parts = append(parts, ctx)
-	}
-	return strings.Join(parts, " · ")
-}
-
-// formatElapsed renders a turn elapsed duration with i18n, in the format used
-// at the top of the rich card status footer.
-//
-// Streaming = true → "⏱ 运行中 12.3 秒..." / "⏱ Running for 12.3s..."
-// Streaming = false → "⏱ 用时 1 分 23 秒"  / "⏱ Elapsed 1m 23s"
-//
-// Currently supports ZH-family (zh / zh-tw) and EN-default. Other languages
-// (ja / es) fall back to EN format. Could be promoted to full MsgKey i18n
-// later if needed.
-func formatElapsed(d time.Duration, streaming bool, lang Language) string {
-	if d < 0 {
-		d = 0
-	}
-	zh := lang == LangChinese || lang == LangTraditionalChinese
-	totalSec := int64(d / time.Second)
-	var dur string
-	switch {
-	case d < time.Minute:
-		if zh {
-			dur = fmt.Sprintf("%.1f 秒", d.Seconds())
-		} else {
-			dur = fmt.Sprintf("%.1fs", d.Seconds())
-		}
-	case d < time.Hour:
-		m := totalSec / 60
-		s := totalSec % 60
-		if zh {
-			dur = fmt.Sprintf("%d 分 %02d 秒", m, s)
-		} else {
-			dur = fmt.Sprintf("%dm %02ds", m, s)
-		}
-	default:
-		h := totalSec / 3600
-		m := (totalSec % 3600) / 60
-		if zh {
-			dur = fmt.Sprintf("%d 小时 %02d 分", h, m)
-		} else {
-			dur = fmt.Sprintf("%dh %02dm", h, m)
-		}
-	}
-	if streaming {
-		if zh {
-			return fmt.Sprintf("⏱ 运行中 %s...", dur)
-		}
-		return fmt.Sprintf("⏱ Running for %s...", dur)
-	}
-	if zh {
-		return fmt.Sprintf("⏱ 用时 %s", dur)
-	}
-	return fmt.Sprintf("⏱ Elapsed %s", dur)
 }
 
 func replyFooterModel(session AgentSession, agent Agent) string {

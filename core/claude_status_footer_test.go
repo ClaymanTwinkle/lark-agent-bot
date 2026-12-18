@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // newClaudeFooterEngine returns an Engine with all three footer-related flags
@@ -124,25 +123,6 @@ func TestFormatReplyFooterQuota(t *testing.T) {
 	other := &UsageReport{Buckets: []UsageBucket{{Windows: []UsageWindow{{UsedPercent: 50, WindowSeconds: 3600}}}}}
 	if got := formatReplyFooterQuota(other, zh); got != "" {
 		t.Fatalf("unknown window quota = %q, want empty", got)
-	}
-}
-
-func TestComposeRichStatusFooterShowsQuota(t *testing.T) {
-	session := &controllableAgentSession{
-		model: "claude-opus-5-5",
-		contextUsage: &ContextUsage{
-			CachedInputTokens: 40000, OutputTokens: 10, ContextWindow: 1_000_000, UsedTokens: 40000,
-		},
-		report: quotaReport(12, 30),
-	}
-	e := newClaudeFooterEngine()
-	e.SetShowWorkdirIndicator(false)
-	got := e.composeRichStatusFooter(false, time.Now(), nil, session, "")
-	if !strings.Contains(got, "claude-opus-5-5 · 5h 12% used · week 30% used · ctx 4% used") {
-		t.Fatalf("rich footer = %q, want the quota status line", got)
-	}
-	if strings.Contains(got, "out ") || strings.Contains(got, " cr ") {
-		t.Fatalf("rich footer still shows token counts: %q", got)
 	}
 }
 

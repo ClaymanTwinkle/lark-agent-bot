@@ -70,6 +70,12 @@ func warnUnknownKeys(path string, keys []string) {
 	}
 }
 
+// removedKeyHints explains keys that older releases took, by their last two
+// parts: such a key is not misspelled, it does nothing any more.
+var removedKeyHints = map[string]string{
+	"display.card_mode": "card_mode was removed in v0.3.63; the Feishu process message ([display] process_message) shows each turn's thinking and tool calls instead",
+}
+
 // unknownKeyHint suggests where an unknown key belongs when a table above it
 // has a field of the same name, e.g. the top level for
 // "log.idle_timeout_mins".
@@ -80,6 +86,9 @@ func unknownKeyHint(dotted string) string {
 		return ""
 	}
 	name := key[len(key)-1]
+	if hint, ok := removedKeyHints[key[len(key)-2]+"."+name]; ok {
+		return hint
+	}
 	configType := reflect.TypeOf(Config{})
 	for i := len(key) - 2; i >= 0; i-- {
 		candidate := append(append(toml.Key{}, key[:i]...), name)

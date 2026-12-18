@@ -598,7 +598,6 @@ func TestProcessMessageParsesFromTOML(t *testing.T) {
 
 func TestValidateProjectDisplayConfig(t *testing.T) {
 	mode := "verbose"
-	cardMode := "modern"
 	negativeHistoryMaxLen := -1
 
 	tests := []struct {
@@ -610,11 +609,6 @@ func TestValidateProjectDisplayConfig(t *testing.T) {
 			name:    "invalid project display mode",
 			display: &DisplayConfig{Mode: &mode},
 			wantErr: `projects[0].display.mode must be "full", "compact", or "quiet"`,
-		},
-		{
-			name:    "invalid project card mode",
-			display: &DisplayConfig{CardMode: &cardMode},
-			wantErr: `projects[0].display.card_mode must be "legacy" or "rich"`,
 		},
 		{
 			name:    "invalid project history max len",
@@ -3754,19 +3748,5 @@ type = "claudecode"
 	got, _ := cfg.Projects[0].Agent.Options["allowed_tools"].([]any)
 	if want := []any{"Bash"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("agent.options.allowed_tools = %#v, want %#v", got, want)
-	}
-}
-
-func TestValidateDisplayConfig_WarnsRichCardModeIsDeprecated(t *testing.T) {
-	for _, mode := range []string{"rich", "legacy"} {
-		buf := captureSlog(t)
-		m := mode
-		if err := validateDisplayConfig("display", &DisplayConfig{CardMode: &m}); err != nil {
-			t.Fatalf("card_mode %q: %v", mode, err)
-		}
-		warned := strings.Contains(buf.String(), "deprecated")
-		if warned != (mode == "rich") {
-			t.Fatalf("card_mode %q: warned = %v, log = %q", mode, warned, buf.String())
-		}
 	}
 }
