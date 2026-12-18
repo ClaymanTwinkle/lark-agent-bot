@@ -5266,7 +5266,11 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			}
 			showThinking := e.display.ThinkingMessages
 			if pw.Thinking(event.Content) {
+				// The text so far went into the process message with it:
+				// it is not part of the answer.
 				showThinking = false
+				segmentStart = len(textParts)
+				silentHold = false
 			}
 			if hasRichCard {
 				// When thinking messages are suppressed, skip card creation.
@@ -5353,7 +5357,11 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			toolCount++
 			showTools := e.display.ToolMessages
 			if pw.ToolUse(event.ToolName, event.ToolInput) {
+				// The text so far went into the process message with it:
+				// it is not part of the answer.
 				showTools = false
+				segmentStart = len(textParts)
+				silentHold = false
 			}
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
@@ -5537,7 +5545,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 								}
 							}
 						}
-					} else if !silentHold {
+					} else if !silentHold && !pw.Holding() {
 						sp.setStatus(CardStatusWorking)
 					}
 				}
@@ -5599,7 +5607,10 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 						}
 					}
 				} else {
-					if !silentHold && sp.canPreview() {
+					// While the process message is in charge, text is not
+					// previewed: until a process event follows it, it may be
+					// process or answer, and the answer goes out on its own.
+					if !silentHold && !pw.Holding() && sp.canPreview() {
 						if releasedNow {
 							sp.appendText(peekSegment) // flush all held chunks at once
 						} else {
@@ -5781,8 +5792,11 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
-			// Tool progress is also hidden when the process message took it.
-			if len(textParts) > 0 && segmentStart == 0 && (!e.display.ToolMessages || pw.Used()) {
+			// When the process message took the turn's earlier text, the answer
+			// is what came after its last process event.
+			if answer := strings.Join(textParts[segmentStart:], ""); pw.Used() && answer != "" {
+				fullResponse = answer
+			} else if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && len(textParts) > 0 {
 				fullResponse = strings.Join(textParts, "")
