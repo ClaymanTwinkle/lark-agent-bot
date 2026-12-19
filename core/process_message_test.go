@@ -15,7 +15,9 @@ import (
 type processStubPlatform struct {
 	stubPlatformEngine
 	startErr  error
-	appendErr error
+	appendErr error // every append fails
+	// appendFailures is how many appends fail before they start working.
+	appendFailures int
 
 	pmu      sync.Mutex
 	creates  int
@@ -29,7 +31,7 @@ func (p *processStubPlatform) StartProcessMessage(_ context.Context, _ any) (Pro
 	if p.startErr != nil {
 		return nil, p.startErr
 	}
-	m := &processStubMessage{appendErr: p.appendErr}
+	m := &processStubMessage{appendErr: p.appendErr, appendFailures: p.appendFailures}
 	p.messages = append(p.messages, m)
 	return m, nil
 }
@@ -51,20 +53,26 @@ func (p *processStubPlatform) message(t *testing.T) *processStubMessage {
 }
 
 type processStubMessage struct {
-	appendErr error
+	appendErr      error
+	appendFailures int
 
 	mu       sync.Mutex
 	steps    []ProcessStep
+	appends  int // calls, failed ones included
 	finished int
 	failed   bool
-	deleted  bool
 }
 
 func (m *processStubMessage) Append(_ context.Context, steps []ProcessStep) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.appends++
 	if m.appendErr != nil {
 		return m.appendErr
+	}
+	if m.appendFailures > 0 {
+		m.appendFailures--
+		return errors.New("unexpected EOF")
 	}
 	m.steps = append(m.steps, steps...)
 	return nil
@@ -75,13 +83,6 @@ func (m *processStubMessage) Finish(_ context.Context, failed bool) error {
 	defer m.mu.Unlock()
 	m.finished++
 	m.failed = failed
-	return nil
-}
-
-func (m *processStubMessage) Delete(_ context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.deleted = true
 	return nil
 }
 
@@ -105,9 +106,9 @@ func (m *processStubMessage) summary() []string {
 
 func newProcessTestEngine(t *testing.T, p Platform, display DisplayCfg) *Engine {
 	t.Helper()
-	old := processFlushInterval
-	processFlushInterval = 10 * time.Millisecond
-	t.Cleanup(func() { processFlushInterval = old })
+	oldFlush, oldRetry := processFlushInterval, processRetryDelay
+	processFlushInterval, processRetryDelay = 10*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { processFlushInterval, processRetryDelay = oldFlush, oldRetry })
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	e.SetDisplayConfig(display)
 	return e
@@ -206,7 +207,10 @@ func TestProcessMessage_ThinkingOnlyTurnGetsMessageAtEnd(t *testing.T) {
 	}
 }
 
-func TestProcessMessage_SilentTurnDeletesMessage(t *testing.T) {
+// A message the user has already seen is not deleted when the turn goes
+// silent: Feishu would leave a "recalled" notice in its place. The agent
+// often goes silent because background work will answer later.
+func TestProcessMessage_SilentTurnKeepsShownMessageAsDone(t *testing.T) {
 	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
 	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
 
@@ -218,8 +222,8 @@ func TestProcessMessage_SilentTurnDeletesMessage(t *testing.T) {
 	)
 
 	m := p.message(t)
-	if !m.deleted || m.finished != 0 {
-		t.Fatalf("deleted=%v finished=%d, want deleted and not finished", m.deleted, m.finished)
+	if m.finished != 1 || m.failed {
+		t.Fatalf("finished=%d failed=%v, want one normal finish", m.finished, m.failed)
 	}
 	if sent := p.getSent(); len(sent) != 0 {
 		t.Fatalf("sent = %#v, want nothing", sent)
@@ -259,8 +263,8 @@ func TestProcessMessage_ScheduledTurnGetsMessageAtEnd(t *testing.T) {
 	if got := m.summary(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("steps = %#v, want %#v", got, want)
 	}
-	if m.finished != 1 || m.failed || m.deleted {
-		t.Fatalf("finished=%d failed=%v deleted=%v, want done once", m.finished, m.failed, m.deleted)
+	if m.finished != 1 || m.failed {
+		t.Fatalf("finished=%d failed=%v, want done once", m.finished, m.failed)
 	}
 	if sent := p.getSent(); len(sent) != 1 || !strings.Contains(sent[0], "Load is fine.") || strings.Contains(sent[0], "Checking load.") {
 		t.Fatalf("sent = %#v, want only the answer", sent)
@@ -277,7 +281,7 @@ func TestProcessMessage_SilentScheduledTurnLeavesNothing(t *testing.T) {
 		Event{Type: EventResult, Content: "NO_REPLY", Done: true},
 	)
 
-	// Not created then deleted: a deleted message still shows as recalled.
+	// Not created at all: there is no message to recall later.
 	if n := p.createCount(); n != 0 {
 		t.Fatalf("creates = %d, want 0", n)
 	}
@@ -363,7 +367,10 @@ func TestProcessMessage_OtherCreateErrorRetriesNextTurn(t *testing.T) {
 	}
 }
 
-func TestProcessWriter_AppendFailureTurnsWriterOff(t *testing.T) {
+// Appends that keep failing turn the writer off for the rest of the turn,
+// but the message still ends with the turn's outcome: a network problem is
+// not the turn failing.
+func TestProcessWriter_AppendFailuresTurnWriterOffButKeepTurnOutcome(t *testing.T) {
 	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, appendErr: errors.New("boom")}
 	e := newProcessTestEngine(t, p, DisplayCfg{ProcessMessage: true})
 	w := e.newProcessWriter(p, "ctx", true)
@@ -374,7 +381,7 @@ func TestProcessWriter_AppendFailureTurnsWriterOff(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for w.ToolUse("Bash", "pwd") {
 		if time.Now().After(deadline) {
-			t.Fatal("writer still on after a failed append")
+			t.Fatal("writer still on after appends kept failing")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -382,8 +389,69 @@ func TestProcessWriter_AppendFailureTurnsWriterOff(t *testing.T) {
 	m := p.message(t)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.finished != 1 || !m.failed {
-		t.Fatalf("finished=%d failed=%v, want the message ended as failed", m.finished, m.failed)
+	if m.finished != 1 || m.failed {
+		t.Fatalf("finished=%d failed=%v, want one normal finish", m.finished, m.failed)
+	}
+	if m.appends != processAppendAttempts {
+		t.Fatalf("appends = %d, want %d attempts", m.appends, processAppendAttempts)
+	}
+}
+
+// One failed append (seen live: a dropped connection, Feishu's "request is
+// processing, please retry") is sent again; nothing is lost and the turn
+// keeps its process message.
+func TestProcessWriter_FailedAppendIsRetried(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, appendFailures: 1}
+	e := newProcessTestEngine(t, p, DisplayCfg{ProcessMessage: true})
+	w := e.newProcessWriter(p, "ctx", true)
+
+	if !w.ToolUse("Bash", "ls") {
+		t.Fatal("first ToolUse = false, want true")
+	}
+	m := p.message(t)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		m.mu.Lock()
+		n := m.appends
+		m.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("failed append was not sent again")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !w.ToolUse("Bash", "pwd") {
+		t.Fatal("writer turned off after one failed append")
+	}
+	w.Finish(false)
+	want := []string{"call:Bash(ls)#t1", "call:Bash(pwd)#t2", "result:Bash=No output#t1", "result:Bash=No output#t2"}
+	if got := m.summary(); !equalLines(got, want) {
+		t.Fatalf("steps =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if m.finished != 1 || m.failed {
+		t.Fatalf("finished=%d failed=%v, want one normal finish", m.finished, m.failed)
+	}
+}
+
+// Steps whose append is still failing when the turn ends are retried before
+// the message ends, not dropped.
+func TestProcessWriter_FinishRetriesPendingSteps(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, appendFailures: 1}
+	e := newProcessTestEngine(t, p, DisplayCfg{ProcessMessage: true})
+	w := e.newProcessWriter(p, "ctx", true)
+
+	if !w.ToolUse("Bash", "ls") {
+		t.Fatal("ToolUse = false, want true")
+	}
+	w.Finish(false) // the first flush can be this final one, and it fails
+	m := p.message(t)
+	if got := m.summary(); len(got) != 2 {
+		t.Fatalf("steps = %#v, want the call and its settled result", got)
+	}
+	if m.finished != 1 || m.failed {
+		t.Fatalf("finished=%d failed=%v, want one normal finish", m.finished, m.failed)
 	}
 }
 

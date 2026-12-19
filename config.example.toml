@@ -207,14 +207,13 @@ level = "info" # debug, info, warn, error
 # Set to 0 to disable truncation (show full content).
 # 设为 0 表示不截断（显示完整内容）。
 #
-# With process_message on (the default), replies to user messages on Feishu put
-# thinking and tool calls in one collapsible process message, so mode,
-# thinking_messages, tool_messages, thinking_max_len, tool_max_len and the Feishu
-# progress_style only apply to scheduled tasks and to turns where the process
-# message is unavailable.
-# process_message 开启时（默认），飞书上回复用户消息的轮次把思考和工具调用放进一条可折叠的过程消息，
+# With process_message on (the default), Feishu turns put thinking and tool
+# calls in one collapsible process message, so mode, thinking_messages,
+# tool_messages, thinking_max_len, tool_max_len and the Feishu progress_style
+# only apply to turns where the process message is unavailable.
+# process_message 开启时（默认），飞书上的轮次把思考和工具调用放进一条可折叠的过程消息，
 # 所以 mode、thinking_messages、tool_messages、thinking_max_len、tool_max_len 和飞书的 progress_style
-# 只影响定时任务，以及过程消息用不了时的展示。
+# 只影响过程消息用不了时的展示。
 
 # [display]
 # mode = "quiet"            # Display mode: "quiet" (default), "compact", or "full"

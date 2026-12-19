@@ -15,7 +15,6 @@ import (
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
-	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
 	"github.com/ClaymanTwinkle/lark-agent-bot/core"
 )
@@ -40,6 +39,10 @@ const (
 	feishuCodeAppScopeMissing  = 99991672
 	feishuCodeUserScopeMissing = 99991679
 	feishuCodeRateLimited      = 99991400
+	// feishuCodeFrequencyLimit is what message_cot answers while an earlier
+	// append to the same message is still being processed ("request is
+	// processing, please retry").
+	feishuCodeFrequencyLimit = 10020
 )
 
 var (
@@ -125,20 +128,6 @@ func (m *cotMessage) Finish(ctx context.Context, failed bool) error {
 		newCotEvent("RUN_FINISHED", map[string]string{"threadId": m.threadID, "runId": m.messageID, "status": "done"}),
 	)
 	return m.send(ctx, events)
-}
-
-func (m *cotMessage) Delete(ctx context.Context) error {
-	req := larkim.NewDeleteMessageReqBuilder().MessageId(m.messageID).Build()
-	return m.p.withFreshTenantAccessTokenRetry(ctx, "delete process message", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
-		resp, err := client.Im.Message.Delete(ctx, req, options...)
-		if err != nil {
-			return fmt.Errorf("%s: delete process message: %w", m.p.tag(), err)
-		}
-		if !resp.Success() {
-			return fmt.Errorf("%s: delete process message code=%d msg=%s", m.p.tag(), resp.Code, resp.Msg)
-		}
-		return nil
-	})
 }
 
 // openLocked prepends the run's opening events the first time anything is
@@ -315,7 +304,7 @@ func (p *Platform) cotCallOnce(ctx context.Context, op, method, path string, bod
 	case 0:
 	case feishuCodeAppScopeMissing, feishuCodeUserScopeMissing:
 		return fmt.Errorf("%s: %s: code=%d msg=%s: %w", p.tag(), op, resp.Code, resp.Msg, core.ErrProcessMessageUnavailable)
-	case feishuCodeRateLimited:
+	case feishuCodeRateLimited, feishuCodeFrequencyLimit:
 		return fmt.Errorf("%s: %s: code=%d: %w", p.tag(), op, resp.Code, errCotRateLimited)
 	default:
 		return fmt.Errorf("%s: %s: code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)

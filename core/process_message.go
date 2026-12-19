@@ -31,9 +31,6 @@ type ProcessMessage interface {
 	Append(ctx context.Context, steps []ProcessStep) error
 	// Finish ends the message; failed marks a turn that did not end normally.
 	Finish(ctx context.Context, failed bool) error
-	// Delete removes the message: the turn ended without a reply (NO_REPLY),
-	// so nothing of it should stay in the chat.
-	Delete(ctx context.Context) error
 }
 
 // ErrProcessMessageUnavailable marks a platform that cannot make process
@@ -78,7 +75,14 @@ var (
 	// processFinishWait is how long the engine waits for the message to end
 	// before it sends the turn's answer.
 	processFinishWait = 5 * time.Second
+	// processRetryDelay is the pause before a failed append is sent again,
+	// growing with each failure in a row.
+	processRetryDelay = time.Second
 )
+
+// processAppendAttempts is how many times in a row an append may fail before
+// the writer stops adding steps for the rest of the turn.
+const processAppendAttempts = 3
 
 // processWriter feeds one turn's events into a process message. The engine
 // calls it from its event loop. Appends run on the writer's own goroutine,
@@ -87,13 +91,19 @@ var (
 //
 // The message is created at the turn's first tool call, or when a turn that
 // only thought ends with a reply; until then steps wait in memory. A turn
-// that only answers gets no message, and one that ends silent (NO_REPLY)
-// has its message deleted. A held writer (turns no user message started,
-// such as scheduled ones) keeps every step in memory and creates the message
-// only when the turn ends with a reply, so a silent turn leaves nothing in
-// the chat, not even a recalled message. If the platform cannot make one, or a call
-// fails, the writer turns off and reports false from then on: the engine
-// then shows the rest of the turn the usual way.
+// that only answers gets no message. A turn that ends silent (NO_REPLY)
+// creates none, but one already in the chat stays and ends as done:
+// deleting a message leaves a "recalled" notice in its place, and the
+// agent often goes silent only because background work will answer later.
+// A held writer (turns no user message started, such as scheduled ones)
+// keeps every step in memory and creates the message only when the turn ends
+// with a reply, so a silent turn leaves nothing in the chat.
+//
+// A failed append is retried a few times. If the platform cannot make a
+// message, or appends keep failing, the writer turns off and reports false
+// from then on: the engine then shows the rest of the turn the usual way. A
+// message already made still ends with the turn's own outcome, so a network
+// hiccup does not mark a turn that went on to finish as failed.
 type processWriter struct {
 	e        *Engine
 	platform Platform
@@ -131,7 +141,7 @@ const (
 	processEndNone processEnd = iota
 	processEndDone
 	processEndFailed
-	processEndDelete
+	processEndSilent // the turn ended without a reply
 )
 
 type processOpenTool struct {
@@ -302,12 +312,13 @@ func (w *processWriter) Finish(failed bool) {
 	w.close(end)
 }
 
-// Discard deletes the message of a turn that ended silent. Safe on nil.
+// Discard ends a turn that went silent: no message is made for it, and one
+// already in the chat ends as done. Safe on nil.
 func (w *processWriter) Discard() {
 	if w == nil {
 		return
 	}
-	w.close(processEndDelete)
+	w.close(processEndSilent)
 }
 
 func (w *processWriter) close(end processEnd) {
@@ -316,16 +327,19 @@ func (w *processWriter) close(end processEnd) {
 		w.words.Reset() // the words a turn ends with are its answer
 		waiting := w.state == processIdle && len(w.pending) > 0
 		w.mu.Unlock()
-		if waiting && end != processEndDelete {
+		if waiting && end != processEndSilent {
 			w.ensureStarted()
 		}
 
 		w.mu.Lock()
-		if w.state != processActive {
+		if w.msg == nil {
 			w.state = processOff
 			w.pending = nil
 			w.mu.Unlock()
 			return
+		}
+		if end == processEndSilent {
+			end = processEndDone
 		}
 		w.ending = end
 		w.mu.Unlock()
@@ -407,11 +421,15 @@ func (w *processWriter) kick() {
 }
 
 // run sends gathered steps every processFlushInterval and ends the message
-// once the turn asks for it.
+// once the turn asks for it. A failed send is retried after a pause; after
+// processAppendAttempts failures in a row the writer gives up on adding
+// steps but still ends the message when the turn ends.
 func (w *processWriter) run() {
 	defer close(w.finished)
 	ticker := time.NewTicker(processFlushInterval)
 	defer ticker.Stop()
+	fails := 0
+	var retryAt time.Time
 	for {
 		select {
 		case <-ticker.C:
@@ -423,13 +441,27 @@ func (w *processWriter) run() {
 		w.mu.Lock()
 		end := w.ending
 		w.mu.Unlock()
-		if end == processEndDelete {
-			w.end(end)
-			return
-		}
-		if !w.flush(end != processEndNone) {
-			w.end(processEndFailed)
-			return
+		if fails < processAppendAttempts {
+			if time.Now().Before(retryAt) {
+				continue // waiting to retry, even once the turn has ended
+			}
+			if err := w.flush(end != processEndNone); err != nil {
+				fails++
+				if fails < processAppendAttempts {
+					slog.Info("process message: append failed, retrying", "platform", w.platform.Name(), "attempt", fails, "error", err)
+					retryAt = time.Now().Add(processRetryDelay * time.Duration(fails))
+					continue
+				}
+				slog.Warn("process message: append failed, using the usual progress display for the rest of this turn",
+					"platform", w.platform.Name(), "attempts", fails, "error", err)
+				w.mu.Lock()
+				w.state = processOff
+				w.pending = nil
+				w.open = nil
+				w.mu.Unlock()
+			} else {
+				fails = 0
+			}
 		}
 		if end != processEndNone {
 			w.end(end)
@@ -438,8 +470,9 @@ func (w *processWriter) run() {
 	}
 }
 
-// flush sends what is pending. False: the message cannot be used any more.
-func (w *processWriter) flush(final bool) bool {
+// flush sends what is pending. On error the steps stay pending, so the next
+// flush sends them again.
+func (w *processWriter) flush(final bool) error {
 	w.mu.Lock()
 	if final {
 		// Settle calls that never got a result, or they keep spinning.
@@ -452,16 +485,17 @@ func (w *processWriter) flush(final bool) bool {
 	w.pending = nil
 	w.mu.Unlock()
 	if len(steps) == 0 {
-		return true
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(w.e.ctx), processCallTimeout)
 	defer cancel()
 	if err := w.msg.Append(ctx, steps); err != nil {
-		slog.Warn("process message: append failed, using the usual progress display for the rest of this turn",
-			"platform", w.platform.Name(), "error", err)
-		return false
+		w.mu.Lock()
+		w.pending = append(steps, w.pending...)
+		w.mu.Unlock()
+		return err
 	}
-	return true
+	return nil
 }
 
 // end closes the message on the platform and turns the writer off.
@@ -471,14 +505,8 @@ func (w *processWriter) end(end processEnd) {
 	w.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(w.e.ctx), processCallTimeout)
 	defer cancel()
-	var err error
-	if end == processEndDelete {
-		err = w.msg.Delete(ctx)
-	} else {
-		err = w.msg.Finish(ctx, end == processEndFailed)
-	}
-	if err != nil {
-		slog.Warn("process message: end failed", "platform", w.platform.Name(), "delete", end == processEndDelete, "error", err)
+	if err := w.msg.Finish(ctx, end == processEndFailed); err != nil {
+		slog.Warn("process message: end failed", "platform", w.platform.Name(), "error", err)
 	}
 }
 

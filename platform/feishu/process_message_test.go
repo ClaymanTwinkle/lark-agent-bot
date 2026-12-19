@@ -28,7 +28,6 @@ type cotServer struct {
 	createURL  string
 	puts       [][]cotEvent
 	completes  []string
-	deletes    []string
 	// createReply, putReplies override the default success answers.
 	createStatus int
 	createReply  string
@@ -90,9 +89,6 @@ func (s *cotServer) handle(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(r.URL.Path, cotPath+"/complete/"):
 		_, _ = io.Copy(io.Discard, r.Body)
 		s.completes = append(s.completes, r.URL.String())
-		fmt.Fprint(w, `{"code":0,"data":{}}`)
-	case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/") && r.Method == http.MethodDelete:
-		s.deletes = append(s.deletes, strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/"))
 		fmt.Fprint(w, `{"code":0,"data":{}}`)
 	default:
 		s.t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -319,38 +315,29 @@ func TestCotMessage_FailedFinishUsesComplete(t *testing.T) {
 	}
 }
 
-func TestCotMessage_DeleteRemovesMessage(t *testing.T) {
-	s := newCotServer(t)
-	ctx := context.Background()
-	m, err := s.platform().StartProcessMessage(ctx, replyContext{chatID: "oc_chat", messageID: "om_msg"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Delete(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(s.deletes) != 1 || s.deletes[0] != "om_cot" {
-		t.Fatalf("deletes = %v", s.deletes)
-	}
-}
-
 func TestCotMessage_RateLimitedAppendIsRetried(t *testing.T) {
 	oldDelay := cotRateLimitDelay
 	cotRateLimitDelay = time.Millisecond
 	t.Cleanup(func() { cotRateLimitDelay = oldDelay })
 
-	s := newCotServer(t)
-	s.putReplies = []string{`{"code":99991400,"msg":"request trigger frequency limit"}`}
-	ctx := context.Background()
-	m, err := s.platform().StartProcessMessage(ctx, replyContext{chatID: "oc_chat", messageID: "om_msg"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Append(ctx, []core.ProcessStep{{Kind: core.ProcessStepParagraph, ID: "p1", Text: "x"}}); err != nil {
-		t.Fatalf("append after one rate limit: %v", err)
-	}
-	if len(s.puts) != 1 {
-		t.Fatalf("puts = %d, want 1 applied", len(s.puts))
+	for _, reply := range []string{
+		`{"code":99991400,"msg":"request trigger frequency limit"}`,
+		// Seen live while an earlier append was still being processed.
+		`{"code":10020,"msg":"This operation triggers the frequency limit","ext":"AppendCOTEvents: request is processing, please retry"}`,
+	} {
+		s := newCotServer(t)
+		s.putReplies = []string{reply}
+		ctx := context.Background()
+		m, err := s.platform().StartProcessMessage(ctx, replyContext{chatID: "oc_chat", messageID: "om_msg"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Append(ctx, []core.ProcessStep{{Kind: core.ProcessStepParagraph, ID: "p1", Text: "x"}}); err != nil {
+			t.Fatalf("append after one refusal %s: %v", reply, err)
+		}
+		if len(s.puts) != 1 {
+			t.Fatalf("puts = %d after %s, want 1 applied", len(s.puts), reply)
+		}
 	}
 }
 
