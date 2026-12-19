@@ -583,3 +583,73 @@ func TestProcessMessage_AnswerOnlyInResultEventIsDelivered(t *testing.T) {
 		}
 	}
 }
+
+// A message sent while a turn runs is queued and handled in the same event
+// loop once that turn ends; it must get a process message of its own rather
+// than writing into the first turn's, which is already finished.
+func TestProcessMessage_QueuedTurnGetsItsOwnMessage(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true, ToolMessages: true, ThinkingMessages: true})
+	sess := newQueuingSession("qs-" + t.Name())
+	key := "test:" + t.Name()
+	session := e.sessions.GetOrCreateActive(key)
+	state := &interactiveState{
+		agentSession: sess,
+		platform:     p,
+		replyCtx:     "ctx-turn1",
+		pendingMessages: []queuedMessage{
+			{platform: p, replyCtx: "ctx-turn2", content: "second", messageID: "m2"},
+		},
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	go func() {
+		sess.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "uptime"}
+		sess.events <- Event{Type: EventResult, Content: "answer1", Done: true}
+		sess.sendMu.Lock()
+		for len(sess.sendCalls) == 0 {
+			sess.sendMu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+			sess.sendMu.Lock()
+		}
+		sess.sendMu.Unlock()
+		sess.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "date"}
+		sess.events <- Event{Type: EventResult, Content: "answer2", Done: true}
+	}()
+
+	sendDone := make(chan error, 1)
+	sendDone <- nil
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, key, "m1", time.Now(), nil, sendDone, "ctx-turn1", 0)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("processInteractiveEvents did not complete in time")
+	}
+
+	p.pmu.Lock()
+	msgs := append([]*processStubMessage(nil), p.messages...)
+	p.pmu.Unlock()
+	if len(msgs) != 2 {
+		t.Fatalf("process messages = %d, want one per turn", len(msgs))
+	}
+	for i, input := range []string{"uptime", "date"} {
+		got := strings.Join(msgs[i].summary(), "\n")
+		if !strings.Contains(got, "call:Bash("+input+")") {
+			t.Errorf("turn %d steps =\n%s\nwant the %s call", i+1, got, input)
+		}
+		if msgs[i].finished != 1 || msgs[i].failed {
+			t.Errorf("turn %d finished=%d failed=%v, want one normal finish", i+1, msgs[i].finished, msgs[i].failed)
+		}
+	}
+	for _, s := range p.getSent() {
+		if strings.Contains(s, "date") && !strings.Contains(s, "answer") {
+			t.Errorf("queued turn's tool call leaked into a message: %q", s)
+		}
+	}
+}
