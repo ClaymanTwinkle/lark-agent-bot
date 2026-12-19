@@ -6017,6 +6017,10 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				}
 				sp = newStreamPreview(e.streamPreview, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
 				cp = newCompactProgressWriter(e.ctx, queued.platform, queued.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), queuedRenderer)
+				// The previous turn's process message has been ended, and an
+				// ended writer takes nothing more: the queued turn needs its
+				// own, or its thinking and tool calls would show nowhere.
+				pw = e.newProcessWriter(queued.platform, queued.replyCtx, queued.messageID != "")
 
 				// Send instant reply for queued turn.
 				if e.instantReply.Enabled {
