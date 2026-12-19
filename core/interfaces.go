@@ -557,6 +557,12 @@ type BackgroundTask struct {
 	ID          string
 	Type        string // agent-specific kind, for logs
 	Description string
+	// RunID tells runs of the same task apart: a subagent woken up again
+	// keeps its ID and gets a new run. Empty when the agent has no runs.
+	RunID string
+	// ParentID is the background task that launched this one, such as the
+	// subagent that started a shell; empty when the main session did.
+	ParentID string
 }
 
 // BackgroundTaskReporter is an optional interface for agent sessions whose

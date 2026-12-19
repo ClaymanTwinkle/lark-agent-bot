@@ -729,6 +729,22 @@ func resultSubtype(raw map[string]any) string {
 	return ""
 }
 
+// isModellessNotificationResult reports whether a result event closes a
+// task notification that Claude Code handled without running the model
+// (num_turns 0). Seen on resume: when the previous process died with a
+// background subagent still running, the new process first reports that
+// task as stopped (reason "unfinished_at_resume") and emits an empty result
+// for it, and only then takes the prompt it was sent. Results of
+// notifications the model did act on (num_turns >= 1) are real turns.
+func isModellessNotificationResult(raw map[string]any) bool {
+	origin, _ := raw["origin"].(map[string]any)
+	if kind, _ := origin["kind"].(string); kind != "task-notification" {
+		return false
+	}
+	turns, ok := raw["num_turns"].(float64)
+	return ok && turns == 0
+}
+
 // isSubagentEvent reports whether a stream-json line belongs to a subagent
 // rather than the main session. Claude Code tags assistant/user messages
 // produced inside a subagent (foreground or background) with the parent
@@ -801,8 +817,10 @@ func (cs *claudeSession) handleSystem(raw map[string]any) {
 // the set of the main session's background tasks changes — a backgrounded
 // Bash command (task_type local_bash), a background subagent or one resumed
 // with SendMessage (local_agent) — and its tasks array is the full current
-// set, empty once the last one finishes. Shells a subagent runs on its own
-// are not in it.
+// set, empty once the last one finishes. Shells a subagent backgrounds are in
+// it too, with parent_task_id naming the subagent; the subagent can finish
+// its run while they still go, and runs again (same task_id, new run_id) when
+// one of them ends.
 func claudeBackgroundTasks(raw map[string]any) []core.BackgroundTask {
 	items, _ := raw["tasks"].([]any)
 	tasks := make([]core.BackgroundTask, 0, len(items))
@@ -817,7 +835,9 @@ func claudeBackgroundTasks(raw map[string]any) []core.BackgroundTask {
 		}
 		typ, _ := m["task_type"].(string)
 		desc, _ := m["description"].(string)
-		tasks = append(tasks, core.BackgroundTask{ID: id, Type: typ, Description: desc})
+		run, _ := m["run_id"].(string)
+		parent, _ := m["parent_task_id"].(string)
+		tasks = append(tasks, core.BackgroundTask{ID: id, Type: typ, Description: desc, RunID: run, ParentID: parent})
 	}
 	return tasks
 }
@@ -1297,6 +1317,12 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	}
 	if sid, ok := raw["session_id"].(string); ok && sid != "" {
 		cs.sessionID.Store(sid)
+	}
+	if isModellessNotificationResult(raw) {
+		// Not the end of any turn: passing it on would end the turn of the
+		// message just sent, before the model has even seen it.
+		slog.Info("claudeSession: ignoring result of a task notification the model did not run on")
+		return
 	}
 
 	// Compaction events arrive as `type:"result"` with `subtype:"compact"`

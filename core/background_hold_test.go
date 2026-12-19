@@ -43,6 +43,13 @@ func (s *bgTaskSession) setTasks(ids ...string) {
 	s.mu.Unlock()
 }
 
+// setTaskList sets the running tasks with their runs and parents.
+func (s *bgTaskSession) setTaskList(tasks ...BackgroundTask) {
+	s.mu.Lock()
+	s.tasks = slices.Clone(tasks)
+	s.mu.Unlock()
+}
+
 func (s *bgTaskSession) BackgroundTasks() []BackgroundTask {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -468,7 +475,7 @@ func TestUnsolicitedReader_AgentExitWhileHeldTellsUser(t *testing.T) {
 	state := &interactiveState{agentSession: sess, platform: p, replyCtx: "ctx"}
 	e.interactiveStates["k"] = state
 	stop := p.StartTyping(context.Background(), "ctx-held")
-	e.holdForBackground(state, "k", &backgroundHold{messageID: "m1", platform: p, replyCtx: "ctx-held", stopTyping: stop, waitFor: map[string]struct{}{"survey": {}}})
+	e.holdForBackground(state, "k", &backgroundHold{messageID: "m1", platform: p, replyCtx: "ctx-held", stopTyping: stop, work: map[string]struct{}{"survey": {}}})
 
 	e.startUnsolicitedReader(state, session, e.sessions, "k")
 	defer e.stopUnsolicitedReader(state)
@@ -488,7 +495,7 @@ func TestCleanupInteractiveState_ReleasesHeldMessages(t *testing.T) {
 	e := newTestEngine()
 	state := &interactiveState{agentSession: sess, platform: p, replyCtx: "ctx"}
 	e.interactiveStates["k"] = state
-	e.holdForBackground(state, "k", &backgroundHold{platform: p, replyCtx: "ctx-held", stopTyping: p.StartTyping(context.Background(), "ctx-held"), waitFor: map[string]struct{}{"survey": {}}})
+	e.holdForBackground(state, "k", &backgroundHold{platform: p, replyCtx: "ctx-held", stopTyping: p.StartTyping(context.Background(), "ctx-held"), work: map[string]struct{}{"survey": {}}})
 
 	e.cleanupInteractiveState("k")
 
@@ -578,10 +585,10 @@ func TestMaybeAutoResetSessionOnIdle_KeepsSessionWithBackgroundWork(t *testing.T
 }
 
 func TestNewBackgroundTasks(t *testing.T) {
-	set := func(ids ...string) map[string]struct{} {
-		m := make(map[string]struct{})
+	set := func(ids ...string) backgroundTasks {
+		m := make(backgroundTasks)
 		for _, id := range ids {
-			m[id] = struct{}{}
+			m[id] = BackgroundTask{ID: id}
 		}
 		return m
 	}
@@ -595,5 +602,88 @@ func TestNewBackgroundTasks(t *testing.T) {
 	}
 	if got := newBackgroundTasks(nil, nil); got != nil {
 		t.Fatalf("newBackgroundTasks = %v, want none", got)
+	}
+}
+
+func TestNewBackgroundTasks_NewRunOfOldTask(t *testing.T) {
+	baseline := backgroundTasks{"agent": {ID: "agent", RunID: "run-1"}}
+	if got := newBackgroundTasks(backgroundTasks{"agent": {ID: "agent", RunID: "run-1"}}, baseline); got != nil {
+		t.Fatalf("newBackgroundTasks = %v, want none for the same run", got)
+	}
+	got := newBackgroundTasks(backgroundTasks{"agent": {ID: "agent", RunID: "run-2"}}, baseline)
+	if _, ok := got["agent"]; !ok || len(got) != 1 {
+		t.Fatalf("newBackgroundTasks = %v, want the agent's new run", got)
+	}
+}
+
+// Seen with Claude Code (PaperXian): a subagent backgrounds a shell and ends
+// its run while the shell goes on; when the shell ends, Claude Code wakes the
+// subagent up again under the same task ID. The message must stay in
+// progress through all of it, and a user turn ending while the subagent runs
+// again must not take over that work.
+func TestBackgroundHold_SubagentShellAndRerunKeepTheMessageInProgress(t *testing.T) {
+	h := newBgTurnHarness(t)
+	agent := func(run string) BackgroundTask { return BackgroundTask{ID: "agent", Type: "local_agent", RunID: run} }
+	shell := BackgroundTask{ID: "shell", Type: "local_bash", RunID: "s-1", ParentID: "agent"}
+	h.sess.onSend = func(n int) {
+		switch n {
+		case 1:
+			h.sess.setTaskList(agent("run-1"))
+			h.sess.reply("Sent the subagent off.")
+		case 2:
+			// The shell ended and the subagent runs again during this turn.
+			h.sess.setTaskList(agent("run-2"))
+			h.sess.reply("Not yet.")
+		}
+	}
+	h.turn("render the sheets", "ctx-1")
+
+	// The subagent's run ends, leaving its shell; the agent's own turn for
+	// that notification ends with only the shell running.
+	h.sess.setTaskList(shell)
+	h.sess.events <- Event{Type: EventText} // content-less wake-up
+	h.sess.reply("The subagent is waiting for its shell.")
+	h.settle()
+	if _, stopped, done := h.p.reactions(); len(stopped) != 0 || len(done) != 0 {
+		t.Fatalf("with the subagent's shell running: stopped=%v done=%v, want ctx-1 still in progress", stopped, done)
+	}
+
+	h.turn("any news?", "ctx-2")
+	_, stopped, done := h.p.reactions()
+	if slices.Contains(stopped, any("ctx-1")) || slices.Contains(done, any("ctx-1")) {
+		t.Fatalf("with the subagent running again: stopped=%v done=%v, want ctx-1 still in progress", stopped, done)
+	}
+	if !slices.Contains(done, any("ctx-2")) {
+		t.Fatalf("done=%v, want ctx-2 done: the subagent's work is ctx-1's", done)
+	}
+	if n := heldMessages(h.state()); n != 1 {
+		t.Fatalf("held messages = %d, want only ctx-1", n)
+	}
+
+	h.sess.setTaskList()
+	h.sess.reply("All sheets rendered.")
+	waitUntil(t, "ctx-1 is marked done", func() bool {
+		_, stopped, done := h.p.reactions()
+		return slices.Contains(stopped, any("ctx-1")) && slices.Contains(done, any("ctx-1"))
+	})
+}
+
+// A turn that resumes a stopped subagent with SendMessage holds its message,
+// even though the subagent's task ID was already listed when the turn began.
+func TestBackgroundHold_ResumedSubagentHoldsTheMessage(t *testing.T) {
+	h := newBgTurnHarness(t)
+	h.sess.setTaskList(BackgroundTask{ID: "agent", Type: "local_agent", RunID: "run-1"})
+	h.sess.onSend = func(int) {
+		h.sess.setTaskList(BackgroundTask{ID: "agent", Type: "local_agent", RunID: "run-2"})
+		h.sess.reply("Asked the subagent to carry on.")
+	}
+
+	h.turn("carry on", "ctx-1")
+
+	if _, stopped, done := h.p.reactions(); len(stopped) != 0 || len(done) != 0 {
+		t.Fatalf("stopped=%v done=%v, want ctx-1 in progress while the resumed subagent runs", stopped, done)
+	}
+	if n := heldMessages(h.state()); n != 1 {
+		t.Fatalf("held messages = %d, want ctx-1 held", n)
 	}
 }
