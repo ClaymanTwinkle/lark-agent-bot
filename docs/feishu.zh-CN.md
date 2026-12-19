@@ -172,7 +172,7 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 > `group_chat_history_share = true` 时，lark-agent-bot 只在内存中保留当前进程观察到的、允许访问的群聊 text/post 消息，并在下一次明确 @ 机器人且真正进入 agent turn 时注入；未 @ 的消息不会触发回复。`/status` 等由 lark-agent-bot 处理的命令不会消费这段待处理上下文，`/new` 会清空对应主频道或话题的上下文。
 > 在 multi-workspace 模式下，`thread_isolation = true` 也会让每个话题独立绑定 workspace；在话题内执行 `/workspace bind <name>` 不会影响同群的其他话题。已有的群级 binding 会保留为默认值，由尚未显式绑定的话题继承，因此回退到旧版本时仍可使用。
 > `progress_style = "compact"` 会把思考/工具进度合并到一条可更新消息里，减少刷屏；`legacy` 保持原有逐条发送；`card` 会使用结构化卡片（标题 + 进度块）持续更新同一条消息，观感比纯文本更清晰。
-> 默认（`[display] process_message = true`）每次回复用户消息时，思考和工具调用都放进一条可折叠的飞书过程消息，答案另发一条。这时 `progress_style` 和 `[display]` 里的思考、工具展示设置只影响定时任务，以及过程消息用不了时（例如应用缺少权限）的展示，机器人会自动回退到它们。设 `process_message = false` 则始终用这些设置。
+> 默认（`[display] process_message = true`）每一轮的思考和工具调用都放进一条可折叠的飞书过程消息，答案另发一条。回复用户消息时过程消息边跑边更新；定时任务的轮次在结束时才发，结束时不回复（`NO_REPLY`）就什么都不发。已经发出来的过程消息，在 agent 最后不回复时也会保留，因为删掉会留下一条"消息已撤回"。这时 `progress_style` 和 `[display]` 里的思考、工具展示设置只影响过程消息用不了时（例如应用缺少权限）的展示，机器人会自动回退到它们。设 `process_message = false` 则始终用这些设置。
 > `domain` 只影响运行时 API / WebSocket 请求地址；CLI `setup/new/bind` 的引导域名仍然使用内置默认值。
 > `ack_emoji = "Get"` 会在消息通过校验、被引擎接受处理或成功入队后异步添加确认表情，无需等待模型启动或前一轮结束。它表示“请求已接收”，会在完成、失败或取消后保留，不表示模型已开始执行或任务已成功。现有 `reaction_emoji`（默认 `"OnIt"`）仍表示实际处理，`done_emoji` 表示完成；若 `ack_emoji` 与 `reaction_emoji` 相同，该表情由接收确认保留，不再作为临时状态移除。
 > 确认默认关闭；不配置、空值或 `"none"` 保持原有行为。权限或 @ 过滤、重复/过时消息、满队列拒绝、已处理的命令与无用户消息的定时任务不会产生确认。确认从引擎接受消息时开始；若后续消息仍在等待已有的会话启动锁，也会等待接受决定。表情 API 采用 5 秒超时的异步尽力请求，失败不影响模型处理；发送前的附件下载、消息解析以及多图合批仍需先完成，多图批次确认在最后一条（批次的主消息）上。
