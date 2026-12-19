@@ -596,9 +596,44 @@ func TestProcessMessageParsesFromTOML(t *testing.T) {
 	}
 }
 
+func TestEffectiveProcessMessageStart(t *testing.T) {
+	msg, tool := ProcessMessageStartMessage, ProcessMessageStartTool
+	tests := []struct {
+		name string
+		cfg  Config
+		proj *ProjectConfig
+		want string
+	}{
+		{name: "default message", cfg: Config{}, proj: &ProjectConfig{}, want: ProcessMessageStartMessage},
+		{name: "no project", cfg: Config{}, proj: nil, want: ProcessMessageStartMessage},
+		{name: "global tool", cfg: Config{Display: DisplayConfig{ProcessMessageStart: &tool}}, proj: &ProjectConfig{}, want: ProcessMessageStartTool},
+		{
+			name: "project overrides global",
+			cfg:  Config{Display: DisplayConfig{ProcessMessageStart: &tool}},
+			proj: &ProjectConfig{Display: &DisplayConfig{ProcessMessageStart: &msg}},
+			want: ProcessMessageStartMessage,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := EffectiveProcessMessageStart(&tt.cfg, tt.proj); got != tt.want {
+				t.Fatalf("EffectiveProcessMessageStart = %q, want %q", got, tt.want)
+			}
+		})
+	}
+	var cfg Config
+	if _, err := toml.Decode("[display]\nprocess_message_start = \"tool\"\n", &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := EffectiveProcessMessageStart(&cfg, nil); got != ProcessMessageStartTool {
+		t.Fatalf("parsed process_message_start = %q, want tool", got)
+	}
+}
+
 func TestValidateProjectDisplayConfig(t *testing.T) {
 	mode := "verbose"
 	negativeHistoryMaxLen := -1
+	badStart := "first_tool"
 
 	tests := []struct {
 		name    string
@@ -614,6 +649,11 @@ func TestValidateProjectDisplayConfig(t *testing.T) {
 			name:    "invalid project history max len",
 			display: &DisplayConfig{HistoryMaxLen: &negativeHistoryMaxLen},
 			wantErr: `projects[0].display.history_max_len must be >= 0`,
+		},
+		{
+			name:    "invalid project process message start",
+			display: &DisplayConfig{ProcessMessageStart: &badStart},
+			wantErr: `projects[0].display.process_message_start must be "message" or "tool"`,
 		},
 	}
 

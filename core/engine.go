@@ -357,6 +357,9 @@ type DisplayCfg struct {
 	// ProcessMessage shows each turn's thinking and tool calls in one native,
 	// collapsible message on platforms that implement ProcessMessageSender.
 	ProcessMessage bool
+	// ProcessMessageStart is when a reply's process message appears:
+	// ProcessStartMessage (also when empty) or ProcessStartTool.
+	ProcessMessageStart string
 }
 
 // InstantReplyCfg controls the immediate confirmation reply sent when a message
@@ -5014,6 +5017,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 	// thinking/tool displays below stay quiet.
 	pw := e.newProcessWriter(state.platform, replyCtx, msgID != "" && at == nil)
 	state.mu.Unlock()
+	pw.Begin()
 	// Every way out of the turn ends the process message: a /stop counts as
 	// done, anything else that skips EventResult as failed.
 	defer func() { pw.Finish(!state.isStopped()) }()
@@ -6021,6 +6025,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				// ended writer takes nothing more: the queued turn needs its
 				// own, or its thinking and tool calls would show nowhere.
 				pw = e.newProcessWriter(queued.platform, queued.replyCtx, queued.messageID != "")
+				pw.Begin()
 
 				// Send instant reply for queued turn.
 				if e.instantReply.Enabled {

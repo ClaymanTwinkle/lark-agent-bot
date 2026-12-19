@@ -239,6 +239,11 @@ level = "info" # debug, info, warn, error
 #                                # above when the app cannot use it (default: true)
 #                                # 把每轮的思考和工具调用放进一条可折叠的飞书过程消息（message_cot），答案照常单独发；
 #                                # 应用用不了这个接口时自动回退到上面的展示设置（默认 true）
+# process_message_start = "message"  # When a reply's process message appears: "message" (as soon as the turn
+#                                # starts, so a plain answer leaves an empty, finished one) or "tool" (at the
+#                                # first tool call; plain answers get none). Scheduled turns always post theirs at the end.
+#                                # 回复用户消息时过程消息何时出现："message"（轮次一开始就出现，只回答不调工具的轮次会留一条空的
+#                                # 已完成消息，默认）或 "tool"（第一次调工具时才出现，纯回答不出现）。定时任务总是在结束时才发。
 
 # Each [[projects]] entry can override these fields with its own
 # [projects.display] block, see Project 1 below.
