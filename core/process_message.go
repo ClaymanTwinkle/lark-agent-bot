@@ -89,10 +89,14 @@ const processAppendAttempts = 3
 // so a slow API does not hold the loop up; only the create call is made
 // inline, once.
 //
-// The message is created at the turn's first tool call, or when a turn that
-// only thought ends with a reply; until then steps wait in memory. A turn
-// that only answers gets no message. A turn that ends silent (NO_REPLY)
-// creates none, but one already in the chat stays and ends as done:
+// A reply to a user message gets its message as the turn starts, so the
+// user sees work begin while the agent is still reading and thinking; a
+// turn that only answers then leaves an empty message that ends as done.
+// With DisplayCfg.ProcessMessageStart = ProcessStartTool it is created at
+// the turn's first tool call instead, or when a turn that only thought ends
+// with a reply; until then steps wait in memory, and a turn that only
+// answers gets no message. A turn that ends silent (NO_REPLY) creates none,
+// but one already in the chat stays and ends as done:
 // deleting a message leaves a "recalled" notice in its place, and the
 // agent often goes silent only because background work will answer later.
 // A held writer (turns no user message started, such as scheduled ones)
@@ -110,6 +114,7 @@ type processWriter struct {
 	replyCtx any
 	i18n     *I18n
 	held     bool // create the message only when the turn ends
+	early    bool // create the message as the turn starts (Begin)
 
 	mu      sync.Mutex
 	state   processState
@@ -162,6 +167,12 @@ func (e *Engine) processMessageAvailable(p Platform) bool {
 	return !off
 }
 
+// When a reply's process message appears (DisplayCfg.ProcessMessageStart).
+const (
+	ProcessStartMessage = "message" // as the turn starts (default)
+	ProcessStartTool    = "tool"    // at the turn's first tool call
+)
+
 // newProcessWriter returns the turn's process writer, or nil when it shows
 // its process the usual way. A turn answering a user message fills its
 // message live; any other turn (scheduled, or started by the agent itself)
@@ -170,7 +181,20 @@ func (e *Engine) newProcessWriter(p Platform, replyCtx any, answersMessage bool)
 	if !e.processMessageAvailable(p) {
 		return nil
 	}
-	return &processWriter{e: e, platform: p, replyCtx: replyCtx, i18n: e.i18n, held: !answersMessage}
+	return &processWriter{
+		e: e, platform: p, replyCtx: replyCtx, i18n: e.i18n,
+		held:  !answersMessage,
+		early: answersMessage && e.display.ProcessMessageStart != ProcessStartTool,
+	}
+}
+
+// Begin creates the message of a turn that shows it from the start; it does
+// nothing for the others. Call it once the turn is under way. Safe on nil.
+func (w *processWriter) Begin() {
+	if w == nil || !w.early {
+		return
+	}
+	w.ensureStarted()
 }
 
 // Used reports whether the writer took any of this turn's process, so the

@@ -174,9 +174,59 @@ func TestProcessMessage_TurnWithToolsFillsMessageAndKeepsAnswerSeparate(t *testi
 	}
 }
 
-func TestProcessMessage_AnswerOnlyTurnCreatesNothing(t *testing.T) {
+// A reply's process message appears as the turn starts, before the agent
+// has sent anything: the user sees work begin while it still reads and
+// thinks. A turn that only answers leaves it empty and done; the answer
+// goes out as its own message.
+func TestProcessMessage_ReplyGetsMessageAsTurnStarts(t *testing.T) {
 	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
 	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
+
+	runProcessTurn(t, e, p, "m1",
+		Event{Type: EventText, Content: "Hi."},
+		Event{Type: EventResult, Content: "Hi.", Done: true},
+	)
+
+	m := p.message(t)
+	if got := m.summary(); len(got) != 0 {
+		t.Fatalf("steps = %#v, want none: the answer is not process", got)
+	}
+	if m.finished != 1 || m.failed {
+		t.Fatalf("finished=%d failed=%v, want one normal finish", m.finished, m.failed)
+	}
+	if sent := p.getSent(); len(sent) != 1 || !strings.Contains(sent[0], "Hi.") {
+		t.Fatalf("sent = %#v, want the answer", sent)
+	}
+}
+
+func TestProcessWriter_BeginCreatesOnlyForEarlyReplies(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		start          string
+		answersMessage bool
+		want           int
+	}{
+		{name: "reply, default start", answersMessage: true, want: 1},
+		{name: "reply, start message", start: ProcessStartMessage, answersMessage: true, want: 1},
+		{name: "reply, start tool", start: ProcessStartTool, answersMessage: true, want: 0},
+		{name: "held turn", answersMessage: false, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+			e := newProcessTestEngine(t, p, DisplayCfg{ProcessMessage: true, ProcessMessageStart: tc.start})
+			w := e.newProcessWriter(p, "ctx", tc.answersMessage)
+			w.Begin()
+			if n := p.createCount(); n != tc.want {
+				t.Fatalf("creates after Begin = %d, want %d", n, tc.want)
+			}
+			w.Finish(false)
+		})
+	}
+}
+
+func TestProcessMessage_StartToolAnswerOnlyTurnCreatesNothing(t *testing.T) {
+	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true, ProcessMessageStart: ProcessStartTool})
 
 	runProcessTurn(t, e, p, "m1",
 		Event{Type: EventText, Content: "Hi."},
@@ -230,9 +280,9 @@ func TestProcessMessage_SilentTurnKeepsShownMessageAsDone(t *testing.T) {
 	}
 }
 
-func TestProcessMessage_SilentThinkingOnlyTurnCreatesNothing(t *testing.T) {
+func TestProcessMessage_StartToolSilentThinkingOnlyTurnCreatesNothing(t *testing.T) {
 	p := &processStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
-	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true})
+	e := newProcessTestEngine(t, p, DisplayCfg{Mode: "quiet", ProcessMessage: true, ProcessMessageStart: ProcessStartTool})
 
 	runProcessTurn(t, e, p, "m1",
 		Event{Type: EventThinking, Content: "Not for me."},
@@ -599,13 +649,13 @@ func TestProcessMessage_AnswerOnlyTurnStillDeliversWholeAnswer(t *testing.T) {
 	if !strings.Contains(all, "Part one. Part two.") {
 		t.Fatalf("output = %q, want the whole answer delivered", all)
 	}
-	if n := p.createCount(); n != 0 {
-		t.Fatalf("creates = %d, want 0", n)
+	if got := p.message(t).summary(); len(got) != 0 {
+		t.Fatalf("process steps = %#v, want none: it was all answer", got)
 	}
 }
 
 func TestCmdQuiet_NotesProcessMessageOnlyWhileItIsUsed(t *testing.T) {
-	const note = "only changes scheduled tasks"
+	const note = "only changes turns where the process message is unavailable"
 	for _, tc := range []struct {
 		name     string
 		enabled  bool

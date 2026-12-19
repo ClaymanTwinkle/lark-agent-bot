@@ -235,7 +235,14 @@ type DisplayConfig struct {
 	ReplyFooter          *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
 	HideAgentFooter      *bool   `toml:"hide_agent_footer"`      // strip agent-emitted model/token footer lines; default false
 	ProcessMessage       *bool   `toml:"process_message"`        // show each turn's thinking and tool calls in one collapsible native message (Feishu message_cot); default true
+	ProcessMessageStart  *string `toml:"process_message_start"`  // when a reply's process message appears: "message" (as the turn starts, default) or "tool" (at its first tool call)
 }
+
+// When the process message of a reply to a user message appears.
+const (
+	ProcessMessageStartMessage = "message" // as soon as the turn starts
+	ProcessMessageStartTool    = "tool"    // at the turn's first tool call
+)
 
 // StreamPreviewConfig controls real-time streaming preview in IM.
 type StreamPreviewConfig struct {
@@ -1082,6 +1089,19 @@ func EffectiveProcessMessage(cfg *Config, proj *ProjectConfig) bool {
 	return true
 }
 
+// EffectiveProcessMessageStart reports when the process message of a reply
+// to a user message appears. Resolution: project [display] > global
+// [display] > default "message".
+func EffectiveProcessMessageStart(cfg *Config, proj *ProjectConfig) string {
+	if proj != nil && proj.Display != nil && proj.Display.ProcessMessageStart != nil {
+		return *proj.Display.ProcessMessageStart
+	}
+	if cfg.Display.ProcessMessageStart != nil {
+		return *cfg.Display.ProcessMessageStart
+	}
+	return ProcessMessageStartMessage
+}
+
 // validatePermissive is like validate but skips the "at least one platform"
 // requirement so that commands like `lark-agent-bot web` can operate on agent-only
 // configs before platforms have been set up.
@@ -1178,6 +1198,13 @@ func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 	}
 	if display.HistoryMaxLen != nil && *display.HistoryMaxLen < 0 {
 		return fmt.Errorf("config: %s.history_max_len must be >= 0", prefix)
+	}
+	if display.ProcessMessageStart != nil {
+		switch *display.ProcessMessageStart {
+		case ProcessMessageStartMessage, ProcessMessageStartTool:
+		default:
+			return fmt.Errorf("config: %s.process_message_start must be \"message\" or \"tool\"", prefix)
+		}
 	}
 	return nil
 }
