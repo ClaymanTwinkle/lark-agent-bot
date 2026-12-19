@@ -689,7 +689,7 @@ type interactiveState struct {
 	backgroundHolds []*backgroundHold
 	// turnStartTasks are the background tasks running before the next turn's
 	// prompt was sent (turnStartNoted); see noteTurnStart.
-	turnStartTasks map[string]struct{}
+	turnStartTasks backgroundTasks
 	turnStartNoted bool
 
 	// What the agent is doing; see sessionWork.
@@ -4941,7 +4941,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 	// bgBaseline is the background tasks already running when the current
 	// turn started; the ones running at its end that are not in it are the
 	// turn's own, and its message stays in progress until they finish.
-	var bgBaseline map[string]struct{}
+	var bgBaseline backgroundTasks
 	// replay is the agent's own turn's events already read from the agent.
 	var replay []Event
 	if at != nil {
@@ -4958,12 +4958,12 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 	holdTurnForBackground := func(p Platform) bool {
 		pending := state.pendingBackgroundTasks()
 		e.settleBackgroundHolds(state, sessionKey, pending, holdDone)
-		mine := newBackgroundTasks(pending, bgBaseline)
+		mine := e.unclaimedBackgroundTasks(state, newBackgroundTasks(pending, bgBaseline))
 		if len(mine) == 0 {
 			return false
 		}
 		e.holdForBackground(state, sessionKey, &backgroundHold{
-			messageID: msgID, platform: p, replyCtx: replyCtx, stopTyping: stopTyping, waitFor: mine,
+			messageID: msgID, platform: p, replyCtx: replyCtx, stopTyping: stopTyping, work: mine,
 		})
 		stopTyping = nil
 		return true

@@ -10,7 +10,9 @@ import "log/slog"
 // A message waits only for the tasks launched during its own turn (and for
 // tasks its follow-up turns launch), so a background shell that never ends,
 // such as a dev server, keeps one message in progress instead of every later
-// one.
+// one. The tasks those tasks launch in turn, and later runs of the same task
+// (a subagent woken up again), are part of the same work: see
+// backgroundHold.adoptFamily.
 type backgroundHold struct {
 	// messageID is the journaled turn this hold extends; "" when the hold
 	// covers a follow-up turn the agent started on its own.
@@ -18,7 +20,40 @@ type backgroundHold struct {
 	platform   Platform
 	replyCtx   any
 	stopTyping func()
-	waitFor    map[string]struct{} // IDs of the background tasks still awaited
+	// work is the IDs of the background tasks the message waits for: the
+	// ones its turns launched and everything they launched. IDs stay after
+	// their task stops, because a task that stops can run again under the
+	// same ID — Claude Code wakes a subagent up again when a shell the
+	// subagent left running finishes. The hold ends once no running task
+	// belongs to it.
+	work map[string]struct{}
+}
+
+// adoptFamily adds the running tasks launched by the hold's work, at any
+// depth, to it.
+func (h *backgroundHold) adoptFamily(pending backgroundTasks) {
+	for added := true; added; {
+		added = false
+		for id, t := range pending {
+			if _, ok := h.work[id]; ok || t.ParentID == "" {
+				continue
+			}
+			if _, ok := h.work[t.ParentID]; ok {
+				h.work[id] = struct{}{}
+				added = true
+			}
+		}
+	}
+}
+
+// running reports whether any task of the hold's work still runs.
+func (h *backgroundHold) running(pending backgroundTasks) bool {
+	for id := range h.work {
+		if _, ok := pending[id]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // holdEnd says why a background hold ends.
@@ -34,10 +69,13 @@ const (
 	holdAbandoned
 )
 
-// pendingBackgroundTasks returns the IDs of the background tasks the agent
-// session reports as still running, nil when there are none or the agent
-// cannot report them.
-func pendingBackgroundTasks(as AgentSession) map[string]struct{} {
+// backgroundTasks are the background tasks running at some point, by ID.
+type backgroundTasks map[string]BackgroundTask
+
+// pendingBackgroundTasks returns the background tasks the agent session
+// reports as still running, nil when there are none or the agent cannot
+// report them.
+func pendingBackgroundTasks(as AgentSession) backgroundTasks {
 	r, ok := as.(BackgroundTaskReporter)
 	if !ok || !as.Alive() {
 		return nil
@@ -46,18 +84,20 @@ func pendingBackgroundTasks(as AgentSession) map[string]struct{} {
 	if len(tasks) == 0 {
 		return nil
 	}
-	ids := make(map[string]struct{}, len(tasks))
+	set := make(backgroundTasks, len(tasks))
 	for _, t := range tasks {
-		ids[t.ID] = struct{}{}
+		set[t.ID] = t
 	}
-	return ids
+	return set
 }
 
-// newBackgroundTasks returns the tasks in pending that are not in baseline.
-func newBackgroundTasks(pending, baseline map[string]struct{}) map[string]struct{} {
+// newBackgroundTasks returns the IDs of the tasks in pending that were not
+// running in baseline: new tasks, and tasks running again since (a subagent
+// resumed with a message gets a new run under its old ID).
+func newBackgroundTasks(pending, baseline backgroundTasks) map[string]struct{} {
 	var added map[string]struct{}
-	for id := range pending {
-		if _, ok := baseline[id]; ok {
+	for id, t := range pending {
+		if old, ok := baseline[id]; ok && old.RunID == t.RunID {
 			continue
 		}
 		if added == nil {
@@ -68,7 +108,7 @@ func newBackgroundTasks(pending, baseline map[string]struct{}) map[string]struct
 	return added
 }
 
-func (s *interactiveState) pendingBackgroundTasks() map[string]struct{} {
+func (s *interactiveState) pendingBackgroundTasks() backgroundTasks {
 	s.mu.Lock()
 	as := s.agentSession
 	s.mu.Unlock()
@@ -87,7 +127,7 @@ func (s *interactiveState) noteTurnStart() {
 
 // takeTurnStart returns what noteTurnStart recorded for the turn now
 // starting, or the tasks running now when nothing was recorded.
-func (s *interactiveState) takeTurnStart() map[string]struct{} {
+func (s *interactiveState) takeTurnStart() backgroundTasks {
 	s.mu.Lock()
 	tasks, noted := s.turnStartTasks, s.turnStartNoted
 	s.turnStartTasks, s.turnStartNoted = nil, false
@@ -99,14 +139,14 @@ func (s *interactiveState) takeTurnStart() map[string]struct{} {
 }
 
 // holdForBackground keeps the message of a turn that just ended marked in
-// progress while the background tasks it launched (waitFor) run. The hold
+// progress while the background tasks it launched (h.work) run. The hold
 // takes over the turn's typing indicator.
 func (e *Engine) holdForBackground(state *interactiveState, sessionKey string, h *backgroundHold) {
 	state.mu.Lock()
 	state.backgroundHolds = append(state.backgroundHolds, h)
 	state.mu.Unlock()
 	slog.Info("turn ended with background tasks running; message stays in progress",
-		"session_key", sessionKey, "msg_id", h.messageID, "tasks", len(h.waitFor))
+		"session_key", sessionKey, "msg_id", h.messageID, "tasks", len(h.work))
 }
 
 // holdForFollowUpTurn marks the latest message in progress while the agent
@@ -153,29 +193,53 @@ func (e *Engine) adoptBackgroundTasks(state *interactiveState, tasks map[string]
 		return
 	}
 	h := state.backgroundHolds[len(state.backgroundHolds)-1]
-	if h.waitFor == nil {
-		h.waitFor = make(map[string]struct{}, len(tasks))
+	if h.work == nil {
+		h.work = make(map[string]struct{}, len(tasks))
 	}
 	for id := range tasks {
-		h.waitFor[id] = struct{}{}
+		h.work[id] = struct{}{}
 	}
+}
+
+// unclaimedBackgroundTasks returns the tasks in ids that no held message
+// waits for. A task can run again while a later turn runs (a subagent woken
+// by its own shell finishing), and that run continues the earlier
+// message's work, not the later one's.
+func (e *Engine) unclaimedBackgroundTasks(state *interactiveState, ids map[string]struct{}) map[string]struct{} {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	var out map[string]struct{}
+	for id := range ids {
+		claimed := false
+		for _, h := range state.backgroundHolds {
+			if _, ok := h.work[id]; ok {
+				claimed = true
+				break
+			}
+		}
+		if claimed {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]struct{})
+		}
+		out[id] = struct{}{}
+	}
+	return out
 }
 
 // settleBackgroundHolds runs at the end of every turn, foreground or not:
 // the agent folds a background task's completion into whatever turn is
 // running, so any turn can be the one that finishes a held message's work.
-// Holds whose tasks are all gone from pending end as how says.
-func (e *Engine) settleBackgroundHolds(state *interactiveState, sessionKey string, pending map[string]struct{}, how holdEnd) {
+// Each hold first takes in the tasks its work launched; the holds none of
+// whose work still runs end as how says.
+func (e *Engine) settleBackgroundHolds(state *interactiveState, sessionKey string, pending backgroundTasks, how holdEnd) {
 	state.mu.Lock()
 	var finished []*backgroundHold
 	kept := state.backgroundHolds[:0]
 	for _, h := range state.backgroundHolds {
-		for id := range h.waitFor {
-			if _, ok := pending[id]; !ok {
-				delete(h.waitFor, id)
-			}
-		}
-		if len(h.waitFor) == 0 {
+		h.adoptFamily(pending)
+		if !h.running(pending) {
 			finished = append(finished, h)
 			continue
 		}

@@ -22,8 +22,8 @@ const agentTurnLockRetry = 50 * time.Millisecond
 // agentTurn is a turn the agent started on its own, typically because a
 // background task finished.
 type agentTurn struct {
-	events   []Event             // the turn's events already read from the agent
-	baseline map[string]struct{} // the background tasks running when it started
+	events   []Event         // the turn's events already read from the agent
+	baseline backgroundTasks // the background tasks running when it started
 }
 
 // stopUnsolicitedReader cancels any running unsolicited reader goroutine and

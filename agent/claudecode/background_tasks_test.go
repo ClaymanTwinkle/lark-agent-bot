@@ -116,3 +116,54 @@ func TestSubagentEventsIgnored(t *testing.T) {
 		t.Fatal("main-session assistant event with parent_tool_use_id=null was dropped")
 	}
 }
+
+// A subagent backgrounds a shell and ends its run while the shell still
+// goes; the list keeps the shell, tied to the subagent by parent_task_id,
+// and a run of the subagent woken again has a new run_id. Captured from
+// Claude Code 2.1.339.
+func TestHandleSystem_BackgroundTasksCarryRunAndParent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cs := &claudeSession{events: make(chan core.Event, 8), ctx: ctx}
+	cs.recoverUsageOnce.Do(func() {})
+
+	cs.handleSystem(apiRetryLine(t, `{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a2fcbcc1ac8e5db31","run_id":"0mxunfm10-06749fa0","task_type":"local_agent","subagent_type":"general-purpose","description":"Run background sleep command","start_time":1797698772036,"accepts_messages":true},{"task_id":"bjrz6ftok","run_id":"0mxunfnme-7f661a33","task_type":"local_bash","description":"Sleep 30s then echo","start_time":1797698774102,"parent_task_id":"a2fcbcc1ac8e5db31"}],"session_id":"sid"}`))
+
+	want := []core.BackgroundTask{
+		{ID: "a2fcbcc1ac8e5db31", Type: "local_agent", Description: "Run background sleep command", RunID: "0mxunfm10-06749fa0"},
+		{ID: "bjrz6ftok", Type: "local_bash", Description: "Sleep 30s then echo", RunID: "0mxunfnme-7f661a33", ParentID: "a2fcbcc1ac8e5db31"},
+	}
+	if got := cs.BackgroundTasks(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("BackgroundTasks() = %+v, want %+v", got, want)
+	}
+}
+
+// Regression: after the process died with a background subagent running,
+// the resumed process reports the subagent stopped and emits an empty result
+// for that notification before it takes the prompt it was sent. That result
+// ended the prompt's turn at once (0 input tokens), and the real answer came
+// as a turn the agent started on its own. Captured from Claude Code 2.1.339.
+func TestHandleResult_IgnoresModellessNotificationResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cs := &claudeSession{events: make(chan core.Event, 8), ctx: ctx}
+	cs.recoverUsageOnce.Do(func() {})
+
+	cs.handleResult(apiRetryLine(t, `{"type":"result","subtype":"success","is_error":false,"duration_api_ms":0,"num_turns":0,"stop_reason":null,"result":"","origin":{"kind":"task-notification"},"session_id":"sid","usage":{"input_tokens":0,"output_tokens":0}}`))
+	select {
+	case ev := <-cs.events:
+		t.Fatalf("got %+v, want no event for a notification the model did not run on", ev)
+	default:
+	}
+
+	// A notification the model acted on is a real turn of its own.
+	cs.handleResult(apiRetryLine(t, `{"type":"result","subtype":"success","is_error":false,"num_turns":1,"stop_reason":"end_turn","result":"DONE2","origin":{"kind":"task-notification","producer":"session-task","runId":"0mxunc3lk-aa3d193d"},"session_id":"sid","usage":{"input_tokens":3,"output_tokens":5}}`))
+	select {
+	case ev := <-cs.events:
+		if ev.Type != core.EventResult || !ev.Done || ev.Content != "DONE2" {
+			t.Fatalf("event = %+v, want the finished turn DONE2", ev)
+		}
+	default:
+		t.Fatal("expected the result of a notification the model acted on")
+	}
+}
