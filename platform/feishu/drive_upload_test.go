@@ -50,6 +50,10 @@ type driveRecorder struct {
 	blockSize int
 	// rejectMembers lists member types the permission API refuses.
 	rejectMembers map[string]bool
+	// prepareCode and deleteCode are the codes upload_prepare and file
+	// deletes answer with; 0 is success.
+	prepareCode int
+	deleteCode  int
 
 	rootCalls   int
 	prepare     map[string]any
@@ -78,6 +82,10 @@ func newDriveTestPlatform(t *testing.T, rec *driveRecorder) *Platform {
 			writeJSON(t, w, map[string]any{"code": 0, "msg": "success", "data": map[string]any{"token": testDriveRoot}})
 		case r.URL.Path == "/open-apis/drive/v1/files/upload_prepare":
 			rec.prepare = decodeBody(t, r)
+			if rec.prepareCode != 0 {
+				writeJSON(t, w, map[string]any{"code": rec.prepareCode, "msg": "refused"})
+				return
+			}
 			size := int(rec.prepare["size"].(float64))
 			writeJSON(t, w, map[string]any{"code": 0, "msg": "success", "data": map[string]any{
 				"upload_id": testUploadID, "block_size": rec.blockSize, "block_num": (size + rec.blockSize - 1) / rec.blockSize,
@@ -121,7 +129,7 @@ func newDriveTestPlatform(t *testing.T, rec *driveRecorder) *Platform {
 			}})
 		case r.URL.Path == "/open-apis/drive/v1/files/"+testDriveFile && r.Method == http.MethodDelete:
 			rec.deleted = append(rec.deleted, testDriveFile+"?type="+r.URL.Query().Get("type"))
-			writeJSON(t, w, map[string]any{"code": 0, "msg": "success", "data": map[string]any{}})
+			writeJSON(t, w, map[string]any{"code": rec.deleteCode, "msg": "answer", "data": map[string]any{}})
 		case r.URL.Path == "/open-apis/im/v1/files":
 			if err := r.ParseMultipartForm(1 << 20); err != nil {
 				t.Errorf("parse im upload form: %v", err)

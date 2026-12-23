@@ -275,6 +275,13 @@ type Platform struct {
 	driveFolderToken string
 	driveRootMu      sync.Mutex
 	driveRootToken   string
+	// driveFiles lists the files uploaded that way. Nil when no data
+	// directory is configured.
+	driveFiles *driveFileLedger
+	// driveRetentionDays is how long they are kept (option
+	// drive_file_retention_days); 0 keeps them forever.
+	driveRetentionDays int
+	driveSweepCancel   context.CancelFunc // guarded by mu
 	// imFileMaxBytes and imImageMaxBytes override defaultIMFileMaxBytes and
 	// defaultIMImageMaxBytes. Only tests set them, so they need not upload
 	// tens of megabytes.
@@ -526,6 +533,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	}
 	driveFolderToken, _ := opts["drive_folder_token"].(string)
 	driveFolderToken = strings.TrimSpace(driveFolderToken)
+	driveRetentionDays, err := parseDriveRetentionDays(name, opts)
+	if err != nil {
+		return nil, err
+	}
 
 	// Webhook mode configuration (for Lark international version)
 	port, _ := opts["port"].(string)
@@ -581,6 +592,8 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		resourceMaxBytes:           defaultResourceMaxBytes,
 		noDriveFallback:            noDriveFallback,
 		driveFolderToken:           driveFolderToken,
+		driveFiles:                 openDriveFileLedger(driveFileLedgerPath(dataDir, name, project, appID)),
+		driveRetentionDays:         driveRetentionDays,
 		typingLedger:               openTypingReactionLedger(typingReactionLedgerPath(dataDir, name, project, appID)),
 		dmChats:                    openDMChats(dmChatsPath(dataDir, name, project, appID)),
 	}
@@ -692,6 +705,7 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	p.mu.Unlock()
 
 	go p.sweepTypingReactions(context.Background())
+	p.startDriveSweep()
 
 	// In webhook mode (private/self-hosted Feishu/Lark), startup must not depend
 	// on a successful bot-info API call. Older private deployments may not support
@@ -5511,6 +5525,7 @@ func (p *Platform) Stop() error {
 	// goroutine could outlive the platform and leak into the next
 	// start cycle.
 	p.stopGroupFilterSupervisor()
+	p.stopDriveSweep()
 	if p.isWSPrimary {
 		remaining := unregisterSharedWS(p)
 		if remaining > 0 {

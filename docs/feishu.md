@@ -248,6 +248,8 @@ Search for and add the following permissions. The "Scope" column can be pasted s
 
 Cloud-space file delivery requires these three granular app permissions; the broader `drive:drive` permission is an alternative. The default template requests the granular permissions automatically. With `--template`, retain these permissions or configure the alternative. Existing apps must enable permissions in the developer console, create and publish a version (including administrator review when required by tenant policy), then resend a file to verify delivery.
 
+Deleting these files automatically with `drive_file_retention_days` also needs the `space:document:delete` permission, unless `drive:drive` is enabled. Neither the default template nor `feishu check` covers it. Without it no file is deleted and the log says `expired cloud-space files not deleted`; once it is granted and published, the overdue files are deleted on the next check.
+
 The default template for new apps includes all of the above, and `feishu check` verifies that each permission in the template has been granted. For an existing bot, add the permissions in the Open Platform and publish; updating the local template does not change the online grants. Cleaning up the bot's own preview messages uses the existing `im:message:send_as_bot`; `im:message:recall` is not needed.
 
 > Feishu uses these permissions to limit which APIs the app can call; which messages and contacts it can actually read is still limited by the app's availability scope and data permissions.

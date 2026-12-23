@@ -11,6 +11,7 @@ import (
 	"mime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ClaymanTwinkle/lark-agent-bot/core"
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -72,7 +73,8 @@ func (p *Platform) sendOversizedFile(ctx context.Context, rc replyContext, data 
 // sendViaDrive uploads data to the app's cloud space, gives the chat read
 // access, and sends a message linking to the file. If any step after the
 // upload fails, the uploaded file is deleted so the space does not collect
-// files nobody was told about.
+// files nobody was told about. Sent files are deleted once they are older
+// than drive_file_retention_days; see sweepDriveFiles.
 func (p *Platform) sendViaDrive(ctx context.Context, rc replyContext, data []byte, fileName string) error {
 	folder, err := p.driveFolder(ctx)
 	if err != nil {
@@ -82,8 +84,16 @@ func (p *Platform) sendViaDrive(ctx context.Context, rc replyContext, data []byt
 	if err != nil {
 		return err
 	}
+	// Listed before anything else can fail, so a file whose send fails and
+	// whose delete fails too is still cleaned up once it expires.
+	uploaded := driveFile{FileToken: fileToken, FileName: fileName, Size: int64(len(data)), UploadedAt: time.Now()}
+	if err := p.driveFiles.add(uploaded); err != nil {
+		slog.Warn(p.tag()+": cloud-space file not listed for cleanup", "file_name", fileName, "file_token", fileToken, "error", err)
+	}
 	discard := func(cause error) error {
-		p.deleteDriveFile(ctx, fileToken)
+		if err := p.removeDriveFile(ctx, fileToken); err != nil {
+			slog.Warn(p.tag()+": failed send left a file in the cloud space", "file_token", fileToken, "error", err)
+		}
 		return cause
 	}
 	if err := p.shareDriveFile(ctx, fileToken, rc); err != nil {
@@ -193,6 +203,10 @@ func (p *Platform) prepareDriveUpload(ctx context.Context, folder, fileName stri
 			resp, err = client.Drive.File.UploadPrepare(ctx, req, options...)
 			if err != nil {
 				return fmt.Errorf("%s: %s: %w", p.tag(), op, err)
+			}
+			if resp.Code == driveCodeFolderFull {
+				return fmt.Errorf("%s: %s code=%d msg=%s: the upload folder holds 1500 items, Feishu's limit; delete some, set drive_file_retention_days, or point drive_folder_token at another folder",
+					p.tag(), op, resp.Code, resp.Msg)
 			}
 			if !resp.Success() {
 				return fmt.Errorf("%s: %s code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)
@@ -396,29 +410,6 @@ func (p *Platform) driveFileURL(ctx context.Context, fileToken string) (string, 
 		}
 	}
 	return "", fmt.Errorf("%s: %s: no url returned", p.tag(), op)
-}
-
-// deleteDriveFile removes a file uploaded for a send that then failed. It
-// only logs failures: the send has already failed with the error that
-// matters.
-func (p *Platform) deleteDriveFile(ctx context.Context, fileToken string) {
-	const op = "delete cloud-space file"
-	err := p.withTransientRetry(ctx, op, func() error {
-		return p.withFreshTenantAccessTokenRetry(ctx, op, func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
-			req := larkdrive.NewDeleteFileReqBuilder().FileToken(fileToken).Type(driveDocTypeFile).Build()
-			resp, err := client.Drive.File.Delete(ctx, req, options...)
-			if err != nil {
-				return fmt.Errorf("%s: %s: %w", p.tag(), op, err)
-			}
-			if !resp.Success() {
-				return fmt.Errorf("%s: %s code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)
-			}
-			return nil
-		})
-	})
-	if err != nil {
-		slog.Warn(p.tag()+": failed send left a file in the cloud space", "file_token", fileToken, "error", err)
-	}
 }
 
 // buildDriveLinkPost builds the post message that stands in for a file

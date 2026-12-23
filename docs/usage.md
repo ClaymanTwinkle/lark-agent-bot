@@ -956,7 +956,7 @@ Notes:
 - The files must exist on the local machine where the agent runs.
 - There must be an active session; otherwise the command fails because lark-agent-bot has no chat context to deliver to.
 - The target platform also enforces its own file-size/type limit at delivery; the effective per-attachment ceiling is the smaller of that limit and `max_attachment_size_mb` (a file that passes lark-agent-bot may still be rejected by the platform).
-- Feishu / Lark only accepts files up to 30 MB and images up to 10 MB as messages. Larger files are uploaded to the app's cloud space and sent as a link (see `drive_fallback` in `config.example.toml`), which can take a few minutes for big files; larger images are sent as files.
+- Feishu / Lark only accepts files up to 30 MB and images up to 10 MB as messages. Larger files are uploaded to the app's cloud space and sent as a link (see `drive_fallback` in `config.example.toml`), which can take a few minutes for big files; larger images are sent as files. Uploaded files are kept until you set `drive_file_retention_days`, which deletes them that many days after upload.
 
 ---
 
