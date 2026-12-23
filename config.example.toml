@@ -1298,14 +1298,23 @@ app_secret = "your-feishu-app-secret"
 #                           # link; images over 10 MB are sent as files. Set false to fail such sends instead.
 #                           # Needs these app scopes: drive:file:upload, drive:drive.metadata:readonly,
 #                           # docs:permission.member:create (or the broader drive:drive, which also lets a failed
-#                           # send delete the file it uploaded). Files are not deleted after sending.
+#                           # send delete the file it uploaded). Sent files are kept; see drive_file_retention_days.
 #                           # 飞书消息接口不收超过 30 MB 的文件和超过 10 MB 的图片。超过 29 MB 的文件会上传到应用的
 #                           # 云空间、给当前会话加只读权限，再以链接形式发出；超过 10 MB 的图片改为按文件发送。
 #                           # 设为 false 则直接报错。需要开通应用权限：drive:file:upload、drive:drive.metadata:readonly、
 #                           # docs:permission.member:create（或直接开 drive:drive，发送失败时还能删掉已上传的文件）。
-#                           # 发出后文件不会自动删除。
+#                           # 发出后文件默认一直保留，见 drive_file_retention_days。
 # drive_folder_token = ""   # Cloud-space folder for those files (default: root of the app's own cloud space).
 #                           # The app must be able to upload to it. / 存放这些文件的云空间文件夹（默认：应用自己云空间的根目录），应用需有上传权限。
+# drive_file_retention_days = 0  # Delete those files this many days after upload (whole number up to 3650; 0 = keep
+#                           # forever). Checked at startup and every 6 hours. Only files this bot uploaded and listed in
+#                           # <data_dir>/run/ are deleted; they go to Feishu's recycle bin and their links in chats stop
+#                           # working. Needs the app scope space:document:delete or drive:drive. Feishu allows 1500 items
+#                           # per folder, and the files use your organization's storage, so set this if you send many.
+#                           # 上传多少天后自动删除这些文件（整数，最大 3650；0 = 一直保留）。启动时和之后每 6 小时检查一次。
+#                           # 只删除本机器人上传并记录在 <data_dir>/run/ 里的文件；文件会进飞书回收站，聊天里的旧链接会打不开。
+#                           # 需要应用权限 space:document:delete 或 drive:drive。飞书单个文件夹最多放 1500 项，
+#                           # 且占用企业的云空间容量，经常发大文件时建议设置。
 
 # Lark (International Version) / Lark 国际版
 # Lark now supports WebSocket long-connection too; webhook mode is only needed

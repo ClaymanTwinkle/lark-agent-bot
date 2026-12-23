@@ -248,6 +248,8 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 
 云空间文件发送需要上述三个细粒度应用权限，也可以用权限范围更大的 `drive:drive` 替代。默认模板自动申请三个细粒度权限；使用 `--template` 时请保留对应权限或自行配置替代权限。已有应用需在开发者后台开通权限，创建版本并发布（按企业策略完成管理员审核），随后重新发送文件验证。
 
+设置 `drive_file_retention_days` 自动清理这些文件时，还需要「删除云空间文件夹和云文档」（`space:document:delete`）权限，开了 `drive:drive` 则不用。默认模板和 `feishu check` 都不包含这一项；没开时文件不会被删除，日志里会有 `expired cloud-space files not deleted`，开通并发布后会自动补删。
+
 默认新建模板包含以上权限，`feishu check` 会核验模板中的每一项是否已授予。已有机器人需要在开放平台补充权限并发布；更新本地模板不会自动修改线上授权。清理机器人自己发送的预览消息可使用已有的 `im:message:send_as_bot`，不必额外申请 `im:message:recall`。
 
 > 飞书用这些权限限制可调用的接口；具体能读到哪些消息、联系人，仍受应用可用范围和数据权限限制。
