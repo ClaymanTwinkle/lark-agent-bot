@@ -88,8 +88,7 @@ const (
 const closeTimeout = 150 * time.Second
 
 const (
-	replyFooterUsageTimeout  = 1500 * time.Millisecond
-	replyFooterUsageCacheTTL = 30 * time.Second
+	replyFooterUsageTimeout = 1500 * time.Millisecond
 	// usageFetchTimeout bounds /usage. Agents that read usage by running
 	// their CLI can take ~15s.
 	usageFetchTimeout = 60 * time.Second
@@ -125,11 +124,6 @@ type RestartRequest struct {
 // DefaultUpgradeRestartWait is how long the restart after /upgrade waits for
 // tasks in progress to finish by default.
 const DefaultUpgradeRestartWait = 120 * time.Minute
-
-type replyFooterUsageCache struct {
-	text      string
-	fetchedAt time.Time
-}
 
 // SaveRestartNotify persists restart info so the new process can send
 // a "restart successful" message after startup.
@@ -547,8 +541,6 @@ type Engine struct {
 	platformLifecycleMu sync.Mutex
 	platformReady       map[Platform]bool
 	stopping            bool
-	replyFooterMu       sync.Mutex
-	replyFooterUsage    replyFooterUsageCache
 
 	// pendingRestartNotify is queued at startup if a /restart was consumed
 	// from the run/restart_notify file. It is dispatched once the platform
@@ -7274,7 +7266,7 @@ func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDi
 		if contextUsed != "" {
 			parts = append(parts, contextUsed)
 			hasStatus = true
-		} else if usage := e.replyFooterUsageText(session, agent); usage != "" {
+		} else if usage := e.replyFooterQuotaText(session); usage != "" {
 			parts = append(parts, usage)
 			hasStatus = true
 		}
@@ -7319,43 +7311,6 @@ func replyFooterReasoningEffort(session AgentSession, agent Agent) string {
 		return strings.TrimSpace(getter.GetReasoningEffort())
 	}
 	return ""
-}
-
-func (e *Engine) replyFooterUsageText(session AgentSession, agent Agent) string {
-	ctx, cancel := context.WithTimeout(e.ctx, replyFooterUsageTimeout)
-	defer cancel()
-
-	if session != nil {
-		if reporter, ok := session.(UsageReporter); ok {
-			if report, err := reporter.GetUsage(ctx); err == nil {
-				return formatReplyFooterQuota(report, e.i18n)
-			}
-		}
-	}
-
-	reporter, ok := agent.(UsageReporter)
-	if !ok {
-		return ""
-	}
-
-	e.replyFooterMu.Lock()
-	cached := e.replyFooterUsage
-	e.replyFooterMu.Unlock()
-	if !cached.fetchedAt.IsZero() && time.Since(cached.fetchedAt) < replyFooterUsageCacheTTL {
-		return cached.text
-	}
-
-	text := ""
-	if report, err := reporter.GetUsage(ctx); err == nil {
-		text = formatReplyFooterQuota(report, e.i18n)
-	} else if !cached.fetchedAt.IsZero() {
-		text = cached.text
-	}
-
-	e.replyFooterMu.Lock()
-	e.replyFooterUsage = replyFooterUsageCache{text: text, fetchedAt: time.Now()}
-	e.replyFooterMu.Unlock()
-	return text
 }
 
 // replyFooterQuotaText renders the subscription quota the session reports as

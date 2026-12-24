@@ -620,9 +620,10 @@ func (a *stubUsageAgent) GetUsage(_ context.Context) (*UsageReport, error) {
 
 type stubReplyFooterAgent struct {
 	stubModelModeAgent
-	workDir string
-	report  *UsageReport
-	err     error
+	workDir    string
+	report     *UsageReport
+	err        error
+	usageCalls atomic.Int32
 }
 
 func (a *stubReplyFooterAgent) SetWorkDir(dir string) {
@@ -634,6 +635,7 @@ func (a *stubReplyFooterAgent) GetWorkDir() string {
 }
 
 func (a *stubReplyFooterAgent) GetUsage(_ context.Context) (*UsageReport, error) {
+	a.usageCalls.Add(1)
 	return a.report, a.err
 }
 
@@ -1046,7 +1048,7 @@ func TestProcessInteractiveEvents_AppendsReplyFooterWhenEnabled(t *testing.T) {
 				Name: "Rate limit",
 				Windows: []UsageWindow{{
 					Name:          "Primary",
-					UsedPercent:   0,
+					UsedPercent:   80,
 					WindowSeconds: 18000,
 				}},
 			}},
@@ -1059,6 +1061,16 @@ func TestProcessInteractiveEvents_AppendsReplyFooterWhenEnabled(t *testing.T) {
 	sessionKey := "telegram:user-footer"
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	agentSession := newControllableSession("s-footer")
+	agentSession.report = &UsageReport{
+		Buckets: []UsageBucket{{
+			Name: "Rate limit",
+			Windows: []UsageWindow{{
+				Name:          "Primary",
+				UsedPercent:   0,
+				WindowSeconds: 18000,
+			}},
+		}},
+	}
 	state := &interactiveState{
 		agentSession: agentSession,
 		platform:     p,
@@ -1069,6 +1081,9 @@ func TestProcessInteractiveEvents_AppendsReplyFooterWhenEnabled(t *testing.T) {
 	agentSession.events <- Event{Type: EventResult, Content: "answer", Done: true}
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-footer", time.Now(), nil, nil, state.replyCtx, 0)
 
+	if calls := agent.usageCalls.Load(); calls != 0 {
+		t.Fatalf("agent.GetUsage was called %d time(s) during reply footer, want 0", calls)
+	}
 	sent := p.getSent()
 	if len(sent) != 1 {
 		t.Fatalf("sent = %#v, want one final reply", sent)
@@ -1076,6 +1091,68 @@ func TestProcessInteractiveEvents_AppendsReplyFooterWhenEnabled(t *testing.T) {
 	want := "answer\n\n*gpt-5.4 · xhigh · 5h 0% used · " + compactReplyFooterPath(workDir) + "*"
 	if sent[0] != want {
 		t.Fatalf("final reply = %q, want %q", sent[0], want)
+	}
+}
+
+// Regression: when a turn produces no context usage and the session has not
+// received passive quota events yet (e.g. fresh Claude Code session before any
+// rate_limit_event, or a zero-token local/empty result), reply footer building
+// must NEVER fall back to agent-level UsageReporter.GetUsage (which runs CLI or
+// HTTP quota probes). Only explicit /usage may invoke agent.GetUsage.
+func TestProcessInteractiveEvents_ReplyFooterNeverProbesAgentUsage(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	workDir := filepath.Join(homeDir, "codes", "lark-agent-bot")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	agent := &stubReplyFooterAgent{
+		stubModelModeAgent: stubModelModeAgent{
+			model:           "claude-opus-4-7",
+			reasoningEffort: "high",
+		},
+		workDir: workDir,
+		report:  quotaReport(12, 34),
+	}
+	p := &stubPlatformEngine{n: "feishu"}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetReplyFooterEnabled(true)
+
+	sessionKey := "feishu:user-no-agent-probe"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-no-agent-probe")
+	// Neither contextUsage nor report is populated on the session.
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-no-agent-probe",
+		agent:        agent,
+	}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventResult, Content: "answer", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-no-agent-probe", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if calls := agent.usageCalls.Load(); calls != 0 {
+		t.Fatalf("agent.GetUsage was called %d time(s) during reply footer, want 0", calls)
+	}
+	sent := p.getSent()
+	if len(sent) != 1 {
+		t.Fatalf("sent = %#v, want one final reply", sent)
+	}
+	want := "answer\n\n*claude-opus-4-7 · high · " + compactReplyFooterPath(workDir) + "*"
+	if sent[0] != want {
+		t.Fatalf("final reply = %q, want %q", sent[0], want)
+	}
+
+	// Direct buildReplyFooter call with nil session must also not probe agent.GetUsage.
+	if got := e.buildReplyFooter(agent, nil, workDir, ""); got != "claude-opus-4-7 · high · "+compactReplyFooterPath(workDir) {
+		t.Fatalf("buildReplyFooter(nil session) = %q", got)
+	}
+	if calls := agent.usageCalls.Load(); calls != 0 {
+		t.Fatalf("agent.GetUsage was called %d time(s) after nil-session buildReplyFooter, want 0", calls)
 	}
 }
 
