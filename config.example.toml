@@ -1293,6 +1293,13 @@ app_secret = "your-feishu-app-secret"
 #                              # 都是独立事件，lark-agent-bot 会在窗口内将它们合并成一条多图消息再分发；如果你的
 #                              # 网络或设备发送间隔超过 500ms 且仍被拆成多轮，可调高（如 800–1200ms）；如果
 #                              # 只是单图发送，希望响应更快，也可以适当调低。
+# max_message_len = 8000    # Longest answer, in characters, sent as one message; a longer one is split at line breaks
+#                           # (500-30000, default: 8000). Feishu takes 30 KB per card, about 10000 Chinese characters
+#                           # minus formatting; a part it still refuses as too long is split again and resent.
+#                           # An answer that streams into one updating message is only split if that update fails.
+#                           # 一条消息最多放多少字的回答，超过就在换行处拆成多条（500-30000，默认 8000）。飞书一张卡片
+#                           # 上限 30 KB，扣掉格式约 10000 个汉字；仍被飞书以超长拒绝的部分会再拆小重发。
+#                           # 边生成边更新同一条消息的回答，只有更新失败时才拆。
 # drive_fallback = true     # Feishu's message APIs reject files over 30 MB and images over 10 MB. Files over 29 MB
 #                           # are uploaded to the app's cloud space, shared with the chat (read-only), and sent as a
 #                           # link; images over 10 MB are sent as files. Set false to fail such sends instead.
