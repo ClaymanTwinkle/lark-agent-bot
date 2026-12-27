@@ -238,7 +238,7 @@ func TestSplitMessageCodeFenceAware_RandomDocuments(t *testing.T) {
 		for n := 1; n <= id; n++ {
 			m := fmt.Sprintf("<%d>", n)
 			count := strings.Count(all, m)
-			if count != 1 && !(headers[m] && count > 1) {
+			if count == 0 || count > 1 && !headers[m] {
 				t.Fatalf("doc %d: %s appears %d times (maxLen %d)", doc, m, count, maxLen)
 			}
 			at := strings.Index(all, m)
