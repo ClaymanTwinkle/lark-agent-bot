@@ -165,6 +165,7 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 # reaction_emoji = "OnIt"      # optional: temporary reaction while the agent works, removed afterwards
 # done_emoji = "DONE"          # optional: reaction added when the agent finishes its reply (default "DONE"); "none" disables it
 # image_batch_window_ms = 500  # optional: window for merging consecutive images (default 500ms, see below)
+# max_message_len = 8000       # optional: longest answer, in characters, sent as one message (500-30000, default 8000, see below)
 ```
 
 > If the app has no interactive card permission, or no card callback is configured in the console, set `enable_feishu_card = false` so every command replies in plain text and users do not miss content when sending a card fails.
@@ -185,6 +186,8 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 
 > The agent adds the `done_emoji` reaction (default `"DONE"` → ✅) to the user's message each time it finishes a reply. When more messages are queued, the previous one also gets the done reaction before the next one is processed. Temporary processing reactions are removed first (a reaction equal to the receipt is kept), then the done reaction is added. This is especially useful in quiet mode, because Feishu does not push a notification when a card is updated in place; the done reaction tells the user the agent has finished. Set `"none"` to disable it.
 > `image_batch_window_ms` sets how long lark-agent-bot waits to merge consecutive images into one agent message (default 500ms). When the Feishu mobile app sends several images at once, each image is a separate event; lark-agent-bot merges those within the window into one multi-image message before passing it to the agent. If your network or device sends them more than 500ms apart and they still get split into several turns (each image handled on its own), raise it to 800–1200ms; if you mostly send single images and want faster responses, lower it. `0` falls back to the default 500ms.
+
+> `max_message_len` sets how many characters of an answer go into one message (default 8000); a longer answer is split at line breaks. A code block cut in two is closed and re-opened, and a table cut in two gets its header rows again. Feishu takes at most 30 KB in a card, and 8000 Chinese characters are about 24 KB. If Feishu still refuses a message as too long, it is split in half and sent again, so a high value loses nothing. When the process message is unavailable, the answer streams into one updating message instead and is only split if that update fails.
 
 ---
 

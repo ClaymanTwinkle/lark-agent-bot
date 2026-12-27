@@ -440,10 +440,10 @@ func tableCellVisualWidth(cell string) int {
 var reTableCellItalic = regexp.MustCompile(`\*([^*]+)\*`)
 
 // SplitMessageCodeFenceAware splits text into chunks no larger than maxLen runes,
-// preferring line boundaries. When a chunk boundary falls inside a code block,
-// the fence is closed at the end of the chunk and re-opened at the start of the
-// next chunk. If a single line exceeds maxLen, it is split within the line at
-// rune boundaries.
+// preferring line boundaries. Every chunk renders on its own: a code block cut
+// in two is closed at the end of one chunk and re-opened at the start of the
+// next, and a table cut in two gets its header rows again. If a single line
+// exceeds maxLen, it is split within the line at rune boundaries.
 func SplitMessageCodeFenceAware(text string, maxLen int) []string {
 	if utf8.RuneCountInString(text) <= maxLen {
 		return []string{text}
@@ -454,13 +454,20 @@ func SplitMessageCodeFenceAware(text string, maxLen int) []string {
 	const closingFenceLen = 4 // rune count of "\n```"
 
 	lines := strings.Split(text, "\n")
+	tableHeads := markdownTableHeads(lines)
 	var chunks []string
 	var current []string
 	// currentLen tracks rune count of strings.Join(current, "\n") + 1.
 	// The invariant is: actual_chunk_runes = currentLen - 1.
 	// This +1 accounting lets the fit check use a single expression.
 	currentLen := 0
-	openFence := "" // opening ``` line when inside a code block, else ""
+	openFence := ""     // opening ``` line when inside a code block, else ""
+	openFenceLine := -1 // index of that line in lines
+
+	add := func(line string) {
+		current = append(current, line)
+		currentLen += utf8.RuneCountInString(line) + 1
+	}
 
 	// effectiveLimit returns the number of "currentLen units" available before
 	// the chunk (plus closingFence if needed) would exceed maxLen.
@@ -471,80 +478,95 @@ func SplitMessageCodeFenceAware(text string, maxLen int) []string {
 		return maxLen
 	}
 
-	// flush emits the current chunk and resets state, re-seeding with the open
-	// fence header so the next chunk is a valid continuation of the code block.
-	flush := func() {
+	// flush emits the current chunk and starts the next one, which goes on with
+	// lines[next], or with the rest of a line when next is -1. Inside a code
+	// block or table the next chunk opens with its head: the fence line or the
+	// two header rows.
+	flush := func(next int) {
 		if len(current) == 0 {
 			return
 		}
-		chunk := strings.Join(current, "\n")
+		var head []string
+		moved := 0 // trailing lines of current that are the head with nothing under it yet
 		if openFence != "" {
+			head = []string{openFence}
+			if next >= 0 && openFenceLine == next-1 {
+				moved = 1
+			}
+		} else if next >= 0 && tableHeads[next] >= 0 && tableHeads[next] < next {
+			first := tableHeads[next]
+			if n := next - first; n <= 2 {
+				head, moved = lines[first:next], n
+			} else {
+				head = lines[first : first+2]
+			}
+		}
+		// A head that would fill much of every chunk is not worth repeating.
+		if utf8.RuneCountInString(strings.Join(head, "\n")) > maxLen/2 {
+			head, moved = nil, 0
+			if openFence != "" {
+				head = []string{"```"}
+			}
+		}
+		if moved > 0 && moved == len(current) {
+			return // current is only the head; what follows goes under it
+		}
+
+		chunk := strings.Join(current[:len(current)-moved], "\n")
+		if openFence != "" && moved == 0 {
 			chunk += closingFence
 		}
 		chunks = append(chunks, chunk)
 		current = nil
 		currentLen = 0
-		if openFence != "" {
-			current = append(current, openFence)
-			currentLen = utf8.RuneCountInString(openFence) + 1
+		for _, line := range head {
+			add(line)
 		}
 	}
 
-	for _, line := range lines {
-		lineRunes := []rune(line)
-		limit := effectiveLimit()
+	for i, line := range lines {
+		lineLen := utf8.RuneCountInString(line)
+		trimmed := strings.TrimSpace(line)
+		fits := func() bool {
+			limit := effectiveLimit()
+			if trimmed == "```" {
+				limit = maxLen // the closing line needs no room for another
+			}
+			return currentLen+lineLen+1 <= limit
+		}
 
-		// Fast path: line fits in the current chunk.
-		if currentLen+len(lineRunes)+1 <= limit {
-			current = append(current, line)
-			currentLen += len(lineRunes) + 1
+		if !fits() {
+			flush(i)
+		}
+		if fits() {
+			add(line)
 		} else {
-			// Line doesn't fit; flush and try again with a fresh chunk.
-			flush()
-			limit = effectiveLimit()
-
-			if currentLen+len(lineRunes)+1 <= limit {
-				// Fits after flush.
-				current = append(current, line)
-				currentLen += len(lineRunes) + 1
-			} else {
-				// The line itself exceeds the limit; split within the line at
-				// rune boundaries, flushing between parts as needed.
-				remaining := lineRunes
-				for len(remaining) > 0 {
-					limit = effectiveLimit()
-					// avail = how many runes we can add to current.
-					// Since currentLen = actual_runes + 1, actual_runes = currentLen - 1,
-					// and a new part adds 1 joining \n plus its own runes:
-					//   new_actual = (currentLen-1) + 1 + avail = currentLen + avail
-					// We need new_actual <= limit, so avail <= limit - currentLen.
-					avail := limit - currentLen
-					if avail <= 0 {
-						// Shouldn't happen after flush, but guard against it.
-						flush()
-						limit = effectiveLimit()
-						avail = limit - currentLen
-					}
-					if avail > len(remaining) {
-						avail = len(remaining)
-					}
-					current = append(current, string(remaining[:avail]))
-					currentLen += avail + 1
-					remaining = remaining[avail:]
-					if len(remaining) > 0 {
-						flush()
-					}
+			// The line itself exceeds the limit; split within the line at
+			// rune boundaries, flushing between parts as needed.
+			remaining := []rune(line)
+			for len(remaining) > 0 {
+				// Since currentLen = actual_runes + 1, actual_runes = currentLen - 1,
+				// and a new part adds 1 joining \n plus its own runes:
+				//   new_actual = (currentLen-1) + 1 + avail = currentLen + avail
+				// We need new_actual <= limit, so avail <= limit - currentLen.
+				// Heads are at most half of maxLen, so only a tiny maxLen needs
+				// the lower bound, which keeps the loop moving.
+				avail := min(max(effectiveLimit()-currentLen, 1), len(remaining))
+				add(string(remaining[:avail]))
+				remaining = remaining[avail:]
+				if len(remaining) > 0 {
+					flush(-1)
 				}
 			}
 		}
 
 		// Track code fence state after processing the line.
-		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "```") {
 			if openFence != "" {
 				openFence = ""
 			} else {
 				openFence = trimmed
+				openFenceLine = i
 			}
 		}
 	}
@@ -552,10 +574,41 @@ func SplitMessageCodeFenceAware(text string, maxLen int) []string {
 	if len(current) > 0 {
 		chunk := strings.Join(current, "\n")
 		if openFence != "" {
-			chunk += "\n```"
+			chunk += closingFence
 		}
 		chunks = append(chunks, chunk)
 	}
 
 	return chunks
+}
+
+// reTableDelimiter matches the row under a table's header, such as
+// "|---|:-:|" or "--- | ---".
+var reTableDelimiter = regexp.MustCompile(`^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$`)
+
+// markdownTableHeads returns, for each line that is part of a table, the index
+// of the table's header row, and -1 for every other line. The header row is
+// followed by the delimiter row.
+func markdownTableHeads(lines []string) []int {
+	heads := make([]int, len(lines))
+	head := -1
+	inFence := false
+	for i, line := range lines {
+		heads[i] = -1
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inFence = !inFence
+			head = -1
+			continue
+		}
+		if inFence || !strings.Contains(line, "|") {
+			head = -1
+			continue
+		}
+		if head < 0 && i+1 < len(lines) && strings.Contains(lines[i+1], "|") &&
+			reTableDelimiter.MatchString(strings.TrimSpace(lines[i+1])) {
+			head = i
+		}
+		heads[i] = head
+	}
+	return heads
 }

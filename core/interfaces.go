@@ -46,6 +46,18 @@ type Platform interface {
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
+// ErrMessageTooLong is wrapped by a platform's send error when the content is
+// over what the platform takes in one message. Core then splits it further.
+var ErrMessageTooLong = errors.New("message too long for one message on this platform")
+
+// MessageLengthLimiter is an optional interface for platforms that set how
+// long a reply may be before core splits it into several messages. Others get
+// defaultMaxMessageLen.
+type MessageLengthLimiter interface {
+	// MaxMessageLen returns the limit in characters.
+	MaxMessageLen() int
+}
+
 // ReplyContextReconstructor is an optional interface for platforms that can
 // recreate a reply context from a session key. This is needed for cron jobs
 // to send messages to users without an incoming message.

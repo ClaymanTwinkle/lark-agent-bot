@@ -19,7 +19,7 @@ const (
 	ProgressCardPayloadPrefix = "__lark_agent_bot_progress_card_v1__:"
 
 	// Keep a margin below platform hard limit for markdown wrappers/code fences.
-	compactProgressMaxChars = maxPlatformMessageLen - 200
+	compactProgressMaxChars = defaultMaxMessageLen - 200
 
 	// Bound each platform progress-card API call so a hung upstream request
 	// does not block the whole turn forever.

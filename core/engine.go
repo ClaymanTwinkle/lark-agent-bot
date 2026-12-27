@@ -28,7 +28,6 @@ import (
 	"unicode/utf8"
 )
 
-const maxPlatformMessageLen = 4000
 const defaultMaxQueuedMessages = 5 // default cap for queued messages per session
 
 // queuedMarkTimeout bounds QueuedIndicator.MarkQueued, which runs while the
@@ -5001,6 +5000,16 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 	sendWorkspaceWithError := func(p Platform, replyCtx any, content string) error {
 		return e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir)
 	}
+	// sendWorkspaceInChunks sends text that may need several messages. One
+	// that fails is logged and does not hold back the rest.
+	sendWorkspaceInChunks := func(p Platform, replyCtx any, text string) {
+		_ = sendInChunks(p, text, func(chunk string, _ bool) error {
+			if err := sendWorkspaceWithError(p, replyCtx, chunk); errors.Is(err, ErrMessageTooLong) {
+				return err
+			}
+			return nil
+		})
+	}
 
 	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
@@ -5254,9 +5263,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 					} else {
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
+							sendWorkspaceInChunks(p, replyCtx, segment)
 						}
 					}
 					segmentStart = len(textParts)
@@ -5270,9 +5277,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 					if !previewActive {
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
+							sendWorkspaceInChunks(p, replyCtx, segment)
 						}
 					}
 					segmentStart = len(textParts)
@@ -5314,9 +5319,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 					} else {
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
+							sendWorkspaceInChunks(p, replyCtx, segment)
 						}
 					}
 					segmentStart = len(textParts)
@@ -5330,9 +5333,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 					if !previewActive {
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
+							sendWorkspaceInChunks(p, replyCtx, segment)
 						}
 					}
 					segmentStart = len(textParts)
@@ -5365,9 +5366,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				// the rich-card path. event.ToolInput itself is left untouched.
 				cardToolInput := truncateIf(toolInput, e.display.ToolMaxLen)
 				if !cp.AppendEvent(ProgressEntryToolUse, cardToolInput, event.ToolName, toolMsg) {
-					for _, chunk := range SplitMessageCodeFenceAware(toolMsg, maxPlatformMessageLen) {
-						sendWorkspace(p, replyCtx, chunk)
-					}
+					sendWorkspaceInChunks(p, replyCtx, toolMsg)
 				}
 			}
 
@@ -5473,9 +5472,7 @@ func (e *Engine) processTurnEvents(state *interactiveState, session *Session, se
 				if !previewActive {
 					segment := strings.Join(textParts[segmentStart:], "")
 					if segment != "" {
-						for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-							sendWorkspace(p, replyCtx, chunk)
-						}
+						sendWorkspaceInChunks(p, replyCtx, segment)
 					}
 				}
 				segmentStart = len(textParts)
@@ -6187,20 +6184,20 @@ channelClosed:
 			if segmentStart < len(textParts) {
 				unsent := strings.Join(textParts[segmentStart:], "")
 				if unsent != "" {
-					for _, chunk := range SplitMessageCodeFenceAware(unsent, maxPlatformMessageLen) {
-						if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
-							return
-						}
+					if err := sendInChunks(p, unsent, func(chunk string, _ bool) error {
+						return sendWorkspaceWithError(p, replyCtx, chunk)
+					}); err != nil {
+						return
 					}
 				}
 			}
 		} else if sp.finish(fullResponse, "") {
 			slog.Debug("stream preview: finalized in-place (process exited)")
 		} else {
-			for _, chunk := range SplitMessageCodeFenceAware(fullResponse, maxPlatformMessageLen) {
-				if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
-					return
-				}
+			if err := sendInChunks(p, fullResponse, func(chunk string, _ bool) error {
+				return sendWorkspaceWithError(p, replyCtx, chunk)
+			}); err != nil {
+				return
 			}
 		}
 	}
@@ -7571,32 +7568,28 @@ func (e *Engine) buildClaudeStatusLineFooter(agent Agent, session AgentSession, 
 	}
 }
 
-// sendChunksWithStatusFooter splits body across maxPlatformMessageLen and sends
-// each chunk via the supplied sendFn. The final chunk carries the structured
-// statusFooter: platforms implementing StatusFooterSender render it as a
-// small/dim block; otherwise the footer is appended inline via
+// sendChunksWithStatusFooter splits body to the platform's message length and
+// sends each chunk via the supplied sendFn. The final chunk carries the
+// structured statusFooter: platforms implementing StatusFooterSender render it
+// as a small/dim block; otherwise the footer is appended inline via
 // appendReplyFooter. Returns true on success, false if any send failed (in
 // which case caller should bail). sendFn is the workspace-aware send closure
 // (so the helper picks up workspace transforms like path remapping).
 func sendChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error) bool {
-	chunks := SplitMessageCodeFenceAware(body, maxPlatformMessageLen)
-	for i, chunk := range chunks {
-		isLast := i == len(chunks)-1
-		if isLast && statusFooter != "" {
+	err := sendInChunks(p, body, func(chunk string, last bool) error {
+		if last && statusFooter != "" {
 			if sfs, ok := p.(StatusFooterSender); ok {
-				if err := sfs.SendWithStatusFooter(ctx, replyCtx, chunk, statusFooter); err == nil {
-					continue
-				} else {
-					slog.Warn("SendWithStatusFooter failed, falling back to inline footer", "error", err)
+				err := sfs.SendWithStatusFooter(ctx, replyCtx, chunk, statusFooter)
+				if err == nil || errors.Is(err, ErrMessageTooLong) {
+					return err
 				}
+				slog.Warn("SendWithStatusFooter failed, falling back to inline footer", "error", err)
 			}
 			chunk = appendReplyFooter(chunk, statusFooter)
 		}
-		if err := sendFn(p, replyCtx, chunk); err != nil {
-			return false
-		}
-	}
-	return true
+		return sendFn(p, replyCtx, chunk)
+	})
+	return err == nil
 }
 
 func appendReplyFooter(content, footer string) string {

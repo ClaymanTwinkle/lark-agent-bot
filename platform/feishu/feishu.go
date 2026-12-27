@@ -230,6 +230,8 @@ type Platform struct {
 	imageBatch       map[string]*imageBatchEntry
 	imageBatchWindow time.Duration // quiet period before flushing a batch; 0 means use defaultImageBatchWindow
 
+	maxMessageLen int // characters of a reply per message; 0 means use defaultMaxMessageLen
+
 	// resourceDownloadHTTP is the bare HTTP client used to download message
 	// resources directly from Feishu with HTTP Range requests. The larkim SDK's
 	// GetMessageResource does not expose a Range header (cc-connect#1741), so for files
@@ -502,6 +504,11 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		imageBatchWindow = time.Duration(ms) * time.Millisecond
 	}
 
+	maxMessageLen, err := parseMaxMessageLen(name, opts)
+	if err != nil {
+		return nil, err
+	}
+
 	// resource_chunk_size_bytes: byte size for each Range request when chunked-
 	// downloading Feishu message resources (issue cc-connect#1741). The larkim SDK does
 	// not expose Range headers, so for resources above ~2 MiB a plain GET
@@ -587,6 +594,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		mentionMap:                 mentionMap,
 		imageBatch:                 make(map[string]*imageBatchEntry),
 		imageBatchWindow:           imageBatchWindow,
+		maxMessageLen:              maxMessageLen,
 		resourceDownloadHTTP:       &http.Client{Timeout: 60 * time.Second},
 		resourceChunkSize:          resourceChunkSize,
 		resourceMaxBytes:           defaultResourceMaxBytes,
@@ -4413,7 +4421,7 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 				return fmt.Errorf("%s: reply api call: %w", p.tag(), err)
 			}
 			if !resp.Success() {
-				return fmt.Errorf("%s: reply failed code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
+				return p.messageAPIError("reply", resp.Code, resp.Msg)
 			}
 			return nil
 		})
@@ -4446,7 +4454,7 @@ func (p *Platform) createMessage(ctx context.Context, chatID, msgType, content, 
 				return fmt.Errorf("%s: %s api call: %w", p.tag(), op, err)
 			}
 			if !resp.Success() {
-				return fmt.Errorf("%s: %s failed code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)
+				return p.messageAPIError(op, resp.Code, resp.Msg)
 			}
 			return nil
 		})
